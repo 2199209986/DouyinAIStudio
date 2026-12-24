@@ -1,0 +1,2 @@
+# DY-INIT-004 协议 V1.0
+JSON Schema Draft 2020-12。task → delivery → review → publish → publish-result → analytics。所有实际文件使用 SHA256 校验；commit 字段使用 Git 提交 SHA。delivery_commit 指成片所在的先前提交，交付清单在后续提交写入，避免自引用。review_commit 指审核文件所在提交。公开仓库仅存通用协议，不存真实授权引用或未发布作品。格式校验不等于业务授权；门禁见 ../DY-PUBLISH-GATE-001.md。日期格式须启用 format 校验。协议为初始设计，尚未实现运行时验证。
