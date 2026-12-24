@@ -1,0 +1,2 @@
+# DY-WORKFLOW-001 V1.0
+流程：PLANNING → READY → PRODUCING → DELIVERED → REVIEWING → APPROVED → PUBLISHING → PLATFORM_REVIEW → PUBLISHED → ANALYZING → ARCHIVED。失败进入 BLOCKED 或 REVISE，返工后重新审核。策划任务含目标、剧本、分镜、素材、标题、封面、话题、验收标准。交付含实际成片、字幕、封面、工程及素材索引、版权记录、制作报告、文件 SHA256 与提交 SHA。审核绑定确切文件版本。仅在审核 PASS、授权有效、平台权限有效、合规通过、版本一致且无重复发布时执行。记录作品 ID、平台审核状态、结果及数据。接口成功不等于公开上线。跨智能体自动触发尚待研发。
