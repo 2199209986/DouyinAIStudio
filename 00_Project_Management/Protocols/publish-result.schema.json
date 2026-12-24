@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Publish result",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "work_id": {
+      "type": "string",
+      "pattern": "^DY-WORK-[0-9]{4,}$"
+    },
+    "idempotency_key": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "status": {
+      "enum": [
+        "PUBLISHING",
+        "PLATFORM_REVIEW",
+        "PUBLISHED",
+        "BLOCKED",
+        "FAILED",
+        "UNKNOWN"
+      ]
+    },
+    "platform_item_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "observed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "evidence": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "schema_version",
+    "work_id",
+    "idempotency_key",
+    "status",
+    "platform_item_id",
+    "observed_at",
+    "evidence"
+  ],
+  "additionalProperties": false
+}
