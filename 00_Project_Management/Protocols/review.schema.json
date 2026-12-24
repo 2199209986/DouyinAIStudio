@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Independent review",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "work_id": {
+      "type": "string",
+      "pattern": "^DY-WORK-[0-9]{4,}$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "delivery_commit": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "video_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "cover_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "publish_plan_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "reviewer": {
+      "const": "ChatGPT"
+    },
+    "score": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "checks": {
+      "type": "object",
+      "properties": {
+        "full_video": {
+          "type": "boolean"
+        },
+        "audio": {
+          "type": "boolean"
+        },
+        "rights": {
+          "type": "boolean"
+        },
+        "compliance": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "full_video",
+        "audio",
+        "rights",
+        "compliance",
+        "version"
+      ],
+      "additionalProperties": false
+    },
+    "decision": {
+      "enum": [
+        "PASS",
+        "REVISE",
+        "REJECT",
+        "BLOCKED"
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "work_id",
+    "revision",
+    "delivery_commit",
+    "video_sha256",
+    "cover_sha256",
+    "publish_plan_sha256",
+    "reviewer",
+    "score",
+    "checks",
+    "decision",
+    "findings"
+  ],
+  "additionalProperties": false
+}
