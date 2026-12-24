@@ -9,3 +9,6 @@
 - [审核](DY-QA-CORE-001.md)
 - [学习](DY-LEARNING-001.md)
 - [任务索引](TASKS.md)
+
+- [机器可读协议](Protocols/README.md)
+- [发布门禁](DY-PUBLISH-GATE-001.md)
