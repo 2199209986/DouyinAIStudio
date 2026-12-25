@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 GITHUB_API_BASE_URL = "https://api.github.com"
 GITHUB_GRAPHQL_URL = f"{GITHUB_API_BASE_URL}/graphql"
@@ -53,6 +53,10 @@ GIT_TREE_MAX_ENTRIES: int = 100000
 
 SHA40_PATTERN = re.compile(r"^[a-f0-9]{40}$")
 OPERATION_ID_PATTERN = re.compile(r"^op-[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
+OPERATION_ID_STRICT_LINE_PATTERN = re.compile(
+    r"^Operation-Id: (op-[A-Za-z0-9][A-Za-z0-9._-]{7,63})$"
+)
+OPERATION_ID_ANY_MARKER_PATTERN = re.compile(r"(?i)operation-id\s*:")
 LINK_NEXT_PATTERN = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 # Secret redaction patterns applied unconditionally to all error strings and diagnostics
@@ -112,6 +116,38 @@ def compute_sha256(raw_bytes: bytes) -> str:
 def generate_operation_id() -> str:
     """Generate a unique verifiable operation ID embedded in commit trailers."""
     return f"op-{uuid.uuid4().hex[:16]}"
+
+
+def match_exact_operation_id(commit_message: str, expected_operation_id: str) -> tuple[bool, str]:
+    """Verify exact standalone-line `Operation-Id: <id>` match in a commit message.
+
+    Stage 4 / R1 residual guarantees:
+    - Exact standalone line match only (`^Operation-Id: <exact_id>$`); prefix matches
+      (e.g., `op-abc12345` matching `op-abc123456789`) and inline text are rejected.
+    - Duplicate or multiple `Operation-Id:` markers anywhere in the commit message are
+      rejected as `DUPLICATE_OR_AMBIGUOUS` to prevent spoofed/repeated marker attribution.
+    """
+    if not isinstance(commit_message, str) or not OPERATION_ID_PATTERN.fullmatch(
+        expected_operation_id
+    ):
+        return False, "INVALID_INPUT"
+
+    lines = [line.rstrip("\r") for line in commit_message.splitlines()]
+    marker_lines = [
+        line for line in lines if OPERATION_ID_ANY_MARKER_PATTERN.search(line)
+    ]
+    if not marker_lines:
+        return False, "MISSING"
+    if len(marker_lines) > 1:
+        return False, "DUPLICATE_OR_AMBIGUOUS"
+
+    only_line = marker_lines[0]
+    m = OPERATION_ID_STRICT_LINE_PATTERN.fullmatch(only_line)
+    if not m:
+        return False, "MALFORMED_OR_NON_STANDALONE"
+    if m.group(1) != expected_operation_id:
+        return False, "MISMATCH"
+    return True, "EXACT_UNIQUE_MATCH"
 
 
 # =====================================================================
@@ -177,6 +213,18 @@ class GitHubServerError(GitHubAdapterError):
 
 class GitHubNetworkError(GitHubAdapterError):
     """Raised on transport/network connectivity errors."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        operation_id: str | None = None,
+        expected_branch_sha: str | None = None,
+    ) -> None:
+        self.operation_id = operation_id
+        self.expected_branch_sha = expected_branch_sha
+        super().__init__(message, status_code=status_code)
 
 
 class GitHubTimeoutError(GitHubNetworkError):
@@ -566,6 +614,18 @@ class CompleteDirectoryList:
 
 
 @dataclass(frozen=True)
+class PendingWriteIntent:
+    """Pre-request operation record persisted BEFORE dispatching a write mutation."""
+
+    operation_id: str
+    branch: str
+    path: str
+    expected_branch_sha: str
+    expected_file_sha: str | None
+    content_sha256: str
+
+
+@dataclass(frozen=True)
 class ControlledWriteResult:
     branch: str
     path: str
@@ -642,6 +702,17 @@ class GitHubAdapter:
         self._timeout_seconds = float(timeout_seconds)
         # In-process idempotency guard against blind duplicate write submissions
         self._submitted_write_keys: set[tuple[str, str, str, str]] = set()
+        # Pre-request persisted operation intents & used operation IDs (R1 residual fix)
+        self._pending_operations: dict[str, PendingWriteIntent] = {}
+        self._used_operation_ids: set[str] = set()
+
+    def get_pending_operation(self, operation_id: str) -> PendingWriteIntent | None:
+        """Retrieve a write intent persisted prior to dispatching a GraphQL mutation."""
+        return self._pending_operations.get(operation_id)
+
+    def list_pending_operations(self) -> tuple[PendingWriteIntent, ...]:
+        """Return all pre-request write intents recorded in this adapter session."""
+        return tuple(self._pending_operations.values())
 
     def __repr__(self) -> str:
         return (
@@ -974,14 +1045,13 @@ class GitHubAdapter:
         per_page: int = 30,
         max_pages: int = 20,
     ) -> PaginatedTaskList:
-        """List files under an allowed directory with strict Link validation & completeness rejection.
+        """Diagnostic-only Contents API directory listing with strict Link & ceiling checks.
 
-        P1-04 guarantees:
-        - Strictly validates every `Link rel='next'` URL matches exact host, directory endpoint,
-          and fixed `ref` (blocking cross-directory or cross-version pagination switches).
-        - Fail-closed completeness check: raises `GitHubIncompleteListingError` if entries reach
-          the Contents API 1,000-item ceiling or if `max_pages` is exhausted while `rel="next"`
-          remains (use `list_directory_complete()` backed by Git Trees API for large directories).
+        IMPORTANT (DY-DEV-001-04): Formal candidate task discovery MUST use
+        `list_directory_complete()` pinned to a fixed 40-hex commit SHA via Git Trees API.
+        This Contents API helper is retained for diagnostics only and still enforces:
+        - Strict `Link rel='next'` host, exact directory endpoint, and fixed `ref` checks.
+        - Fail-closed `GitHubIncompleteListingError` on `>= 1000` entries or page exhaustion.
         """
         checked_ref = self.policy.assert_read_ref(ref)
         checked_dir = self.policy.assert_read_path(directory.rstrip("/"))
@@ -1078,16 +1148,18 @@ class GitHubAdapter:
         expected_branch_sha: str,
         expected_file_sha: str | None,
         operation_id: str | None = None,
+        on_before_send: Callable[[PendingWriteIntent], None] | None = None,
     ) -> ControlledWriteResult:
         """Perform an atomic server-side CAS write on an isolated test branch via GraphQL.
 
-        P0-01 guarantees:
+        P0-01 & Stage 4 residual guarantees:
         - Uses GitHub GraphQL `createCommitOnBranch` passing `expectedHeadOid=expected_branch_sha`,
           closing the GET-HEAD -> PUT-contents race window even when concurrent commits modify
           unrelated files on the same branch.
-        - Embeds `Operation-Id: <operation_id>` in the commit body for P1-03 audit/reconciliation.
-        - Enforces mandatory post-write read-back verifying commit message Operation-Id, blob SHA,
-          and content SHA-256 at the returned commit SHA.
+        - Generates and persists `PendingWriteIntent` (with unique `operation_id`) BEFORE
+          sending any network request, rejecting duplicate `operation_id` reuse.
+        - Embeds `Operation-Id: <operation_id>` as an exact standalone line in the commit body
+          and verifies exact standalone-line match on mandatory post-write read-back.
         """
         checked_branch, checked_path = self.policy.assert_write_target(branch, path)
         if not SHA40_PATTERN.fullmatch(expected_branch_sha):
@@ -1096,10 +1168,18 @@ class GitHubAdapter:
             raise ScopeViolationError("expected_file_sha must be None or a 40-hex blob SHA.")
         if not commit_message or not commit_message.strip():
             raise ValueError("commit_message must be non-empty.")
+        if OPERATION_ID_ANY_MARKER_PATTERN.search(commit_message):
+            raise ValueError(
+                "commit_message headline must not embed duplicate Operation-Id markers."
+            )
 
         op_id = operation_id or generate_operation_id()
         if not OPERATION_ID_PATTERN.fullmatch(op_id):
             raise ValueError(f"Invalid operation_id format: '{op_id}'.")
+        if op_id in self._used_operation_ids:
+            raise GitHubConflictError(
+                f"Duplicate operation_id '{op_id}' rejected; generate a fresh operation_id after reconciliation."
+            )
 
         content_sha256 = compute_sha256(content_bytes)
         write_key = (checked_branch, checked_path, expected_branch_sha, content_sha256)
@@ -1134,8 +1214,20 @@ class GitHubAdapter:
                 f"remote is {remote_file_sha}."
             )
 
-        # Record submission key before network call to prevent blind duplicate retries
+        # Persist operation intent BEFORE dispatching any write request
+        intent = PendingWriteIntent(
+            operation_id=op_id,
+            branch=checked_branch,
+            path=checked_path,
+            expected_branch_sha=expected_branch_sha,
+            expected_file_sha=expected_file_sha,
+            content_sha256=content_sha256,
+        )
+        self._pending_operations[op_id] = intent
+        self._used_operation_ids.add(op_id)
         self._submitted_write_keys.add(write_key)
+        if on_before_send is not None:
+            on_before_send(intent)
 
         gql_body = {
             "query": CREATE_COMMIT_ON_BRANCH_MUTATION,
@@ -1162,13 +1254,28 @@ class GitHubAdapter:
             },
         }
 
-        gql_resp, _ = self._request_json(
-            "POST",
-            self._graphql_url(),
-            context=f"graphql_atomic_write:{checked_branch}:{checked_path}",
-            require_auth=True,
-            json_body=gql_body,
-        )
+        try:
+            gql_resp, _ = self._request_json(
+                "POST",
+                self._graphql_url(),
+                context=f"graphql_atomic_write:{checked_branch}:{checked_path}",
+                require_auth=True,
+                json_body=gql_body,
+            )
+        except GitHubTimeoutError as err:
+            raise GitHubTimeoutError(
+                str(err),
+                status_code=err.status_code,
+                operation_id=op_id,
+                expected_branch_sha=expected_branch_sha,
+            ) from err
+        except GitHubNetworkError as err:
+            raise GitHubNetworkError(
+                str(err),
+                status_code=err.status_code,
+                operation_id=op_id,
+                expected_branch_sha=expected_branch_sha,
+            ) from err
 
         # Parse GraphQL application-level errors (GitHub returns HTTP 200 with "errors" array!)
         if isinstance(gql_resp, Mapping) and gql_resp.get("errors"):
@@ -1187,6 +1294,7 @@ class GitHubAdapter:
                 "STALE_DATA" in err_types
                 or "expected branch to point" in low
                 or "expectedheadoid" in low
+                or "but expected " in low
                 or "out of date" in low
                 or "not match" in low
                 or "conflict" in low
@@ -1213,16 +1321,16 @@ class GitHubAdapter:
                 "GraphQL createCommitOnBranch response missing valid commit OID."
             )
 
-        # Mandatory post-write read-back at the exact returned commit SHA (file + commit Operation-Id)
+        # Mandatory post-write read-back at the exact returned commit SHA (file + exact standalone Operation-Id)
         readback = self.get_file(checked_path, ref=new_commit_sha)
         readback_commit = self.get_commit(new_commit_sha)
         expected_blob = compute_git_blob_sha(content_bytes)
-        op_trailer = f"Operation-Id: {op_id}"
+        op_ok, _ = match_exact_operation_id(readback_commit.message, op_id)
         if (
             readback.blob_sha != expected_blob
             or readback.content_sha256 != content_sha256
             or readback.content_bytes != content_bytes
-            or op_trailer not in readback_commit.message
+            or not op_ok
         ):
             raise GitHubReadbackMismatchError(
                 f"Post-write read-back verification failed for '{checked_path}'@{new_commit_sha}."
@@ -1286,9 +1394,25 @@ class GitHubAdapter:
             )
 
         remote_commit = self.get_commit(remote_ref.commit_sha)
-        op_marker = f"Operation-Id: {operation_id}"
+        op_exact_ok, op_match_status = match_exact_operation_id(
+            remote_commit.message, operation_id
+        )
+        if op_match_status == "DUPLICATE_OR_AMBIGUOUS":
+            # Duplicate/ambiguous Operation-Id markers cannot prove attribution -> stay UNKNOWN
+            return UnknownWriteReconciliation(
+                branch=checked_branch,
+                path=checked_path,
+                operation_id=operation_id,
+                remote_branch_sha=remote_ref.commit_sha,
+                outcome="UNKNOWN_AMBIGUOUS_OP_ID",
+                matched_commit_sha=None,
+                remote_blob_sha=r_blob,
+                remote_content_sha256=r_sha256,
+                auto_retry_allowed=False,
+            )
+
         op_matched = (
-            op_marker in remote_commit.message
+            op_exact_ok
             and expected_branch_sha in remote_commit.parent_shas
             and r_sha256 == expected_content_sha256
         )
@@ -1300,6 +1424,20 @@ class GitHubAdapter:
                 remote_branch_sha=remote_ref.commit_sha,
                 outcome="APPLIED_VERIFIED_BY_OP_ID",
                 matched_commit_sha=remote_ref.commit_sha,
+                remote_blob_sha=r_blob,
+                remote_content_sha256=r_sha256,
+                auto_retry_allowed=False,
+            )
+
+        if op_exact_ok:
+            # Exact Operation-Id line found, but parent commit or content SHA-256 mismatch -> stay UNKNOWN
+            return UnknownWriteReconciliation(
+                branch=checked_branch,
+                path=checked_path,
+                operation_id=operation_id,
+                remote_branch_sha=remote_ref.commit_sha,
+                outcome="UNKNOWN_OR_DIVERGED",
+                matched_commit_sha=None,
                 remote_blob_sha=r_blob,
                 remote_content_sha256=r_sha256,
                 auto_retry_allowed=False,

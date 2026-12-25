@@ -835,3 +835,200 @@ def test_r1_p1_04_git_trees_complete_listing_and_truncated_rejection() -> None:
         GitHubAdapter(_make_policy(), transport=FakeTransport(truncated_tree_handler)).list_directory_complete(
             "04_Production_Tasks", ref=COMMIT_A
         )
+
+
+# =====================================================================
+# DY-DEV-001-04 Stage 3 Residual Hardening Tests
+# =====================================================================
+
+
+def test_stage4_residual_exact_operation_id_rejects_prefix_inline_and_duplicates() -> None:
+    from adapters.github_adapter import match_exact_operation_id
+
+    target = "op-exact-12345678"
+    # Exact standalone line passes
+    assert match_exact_operation_id(f"headline\n\nOperation-Id: {target}", target) == (
+        True,
+        "EXACT_UNIQUE_MATCH",
+    )
+    # Prefix match MUST be rejected
+    assert match_exact_operation_id(f"headline\n\nOperation-Id: {target}999", target) == (
+        False,
+        "MISMATCH",
+    )
+    # Non-standalone / inline text MUST be rejected
+    assert match_exact_operation_id(f"headline\n\nprefix Operation-Id: {target}", target) == (
+        False,
+        "MALFORMED_OR_NON_STANDALONE",
+    )
+    assert match_exact_operation_id(f"headline\n\nOperation-Id: {target} trailing", target) == (
+        False,
+        "MALFORMED_OR_NON_STANDALONE",
+    )
+    # Duplicate / multiple Operation-Id lines MUST be rejected even when one matches
+    dup_msg = f"headline\n\nOperation-Id: op-spoof-00000001\nOperation-Id: {target}"
+    assert match_exact_operation_id(dup_msg, target) == (False, "DUPLICATE_OR_AMBIGUOUS")
+
+    # Verify reconcile_unknown_write rejects duplicate Operation-Id lines and stays UNKNOWN
+    branch = "test/dy-auto-001-03-probe"
+    path = "11_Tests/sandbox_probes/dup_op.txt"
+    payload = b"same bytes\n"
+    sha256 = compute_sha256(payload)
+
+    def dup_marker_handler(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
+        if u.endswith(f"/git/ref/heads/{branch}"):
+            return _json_resp(200, {"object": {"sha": COMMIT_B, "type": "commit"}})
+        if f"/contents/{path}?ref={COMMIT_B}" in u:
+            return _json_resp(200, _file_payload(path, payload))
+        if u.endswith(f"/commits/{COMMIT_B}"):
+            return _json_resp(200, _commit_payload(COMMIT_B, dup_msg, parents=[COMMIT_A]))
+        return _json_resp(404, {"message": "Not Found"})
+
+    rec = GitHubAdapter(_make_policy(), transport=FakeTransport(dup_marker_handler)).reconcile_unknown_write(
+        branch=branch,
+        path=path,
+        expected_branch_sha=COMMIT_A,
+        expected_content_sha256=sha256,
+        operation_id=target,
+    )
+    assert rec.outcome == "UNKNOWN_AMBIGUOUS_OP_ID"
+    assert rec.matched_commit_sha is None
+    assert rec.auto_retry_allowed is False
+
+
+def test_stage4_residual_operation_id_persisted_before_request_and_preserved_on_timeout() -> None:
+    branch = "test/dy-auto-001-03-probe"
+    path = "11_Tests/sandbox_probes/timeout_intent.txt"
+    payload = b"before-send persistence\n"
+    events: list[str] = []
+
+    def timeout_on_gql(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
+        if m == "GET" and u.endswith(f"/git/ref/heads/{branch}"):
+            return _json_resp(200, {"object": {"sha": COMMIT_A, "type": "commit"}})
+        if m == "GET" and f"/contents/{path}" in u:
+            return _json_resp(404, {"message": "Not Found"})
+        if m == "POST" and u.endswith("/graphql"):
+            events.append("network_send")
+            raise GitHubTimeoutError("Simulated GraphQL timeout")
+        return _json_resp(404, {"message": "Not Found"})
+
+    adapter = GitHubAdapter(
+        _make_policy(),
+        token_provider=StaticTokenProvider(FAKE_SECRET),
+        transport=FakeTransport(timeout_on_gql),
+    )
+
+    with pytest.raises(GitHubTimeoutError) as exc_info:
+        adapter.controlled_write_file(
+            branch=branch,
+            path=path,
+            content_bytes=payload,
+            commit_message="test timeout intent",
+            expected_branch_sha=COMMIT_A,
+            expected_file_sha=None,
+            on_before_send=lambda intent: events.append(f"persisted:{intent.operation_id}"),
+        )
+
+    assert len(events) == 2
+    assert events[0].startswith("persisted:op-")
+    assert events[1] == "network_send"
+    saved_op_id = exc_info.value.operation_id
+    assert saved_op_id is not None
+    assert exc_info.value.expected_branch_sha == COMMIT_A
+    intent = adapter.get_pending_operation(saved_op_id)
+    assert intent is not None
+    assert intent.operation_id == saved_op_id
+    assert intent.content_sha256 == compute_sha256(payload)
+
+
+@pytest.mark.parametrize("perm_level", ["read", "triage", "none"])
+def test_stage4_residual_readonly_account_permission_negative(perm_level: str) -> None:
+    def readonly_handler(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
+        if f"/commits/{COMMIT_A}" in u:
+            return _json_resp(
+                200,
+                _commit_payload(COMMIT_A, "signed commit", login="readonly-user", verified=True, reason="valid"),
+            )
+        if "/collaborators/readonly-user/permission" in u:
+            return _json_resp(200, {"permission": perm_level})
+        return _json_resp(404, {"message": "Not Found"})
+
+    adapter = GitHubAdapter(
+        _make_policy(),
+        token_provider=StaticTokenProvider(FAKE_SECRET),
+        transport=FakeTransport(readonly_handler),
+    )
+    res = adapter.verify_commit_provenance(commit_sha=COMMIT_A, trusted_logins=["readonly-user"])
+    assert res.repo_permission == perm_level
+    assert res.remote_authorized is False
+    assert any("insufficient repository permission" in r.lower() for r in res.denial_reasons)
+
+
+@pytest.mark.parametrize("bad_truncated_payload", [{}, {"truncated": None}, {"truncated": "false"}, {"truncated": 0}])
+def test_stage4_residual_missing_or_nonbool_truncated_field_rejected(
+    bad_truncated_payload: dict[str, Any],
+) -> None:
+    def missing_flag_handler(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
+        if u.endswith(f"/commits/{COMMIT_A}"):
+            return _json_resp(200, _commit_payload(COMMIT_A, "head", tree_sha=TREE_ROOT))
+        if u.endswith(f"/git/trees/{TREE_ROOT}"):
+            return _json_resp(
+                200,
+                {
+                    "sha": TREE_ROOT,
+                    "truncated": False,
+                    "tree": [{"path": "04_Production_Tasks", "type": "tree", "sha": TREE_DIR}],
+                },
+            )
+        if u.endswith(f"/git/trees/{TREE_DIR}"):
+            body = {"sha": TREE_DIR, "tree": []}
+            body.update(bad_truncated_payload)
+            return _json_resp(200, body)
+        return _json_resp(404, {"message": "Not Found"})
+
+    with pytest.raises(GitHubIncompleteListingError, match="missing boolean 'truncated'"):
+        GitHubAdapter(_make_policy(), transport=FakeTransport(missing_flag_handler)).list_directory_complete(
+            "04_Production_Tasks", ref=COMMIT_A
+        )
+
+
+def test_stage4_simultaneous_graphql_ref_cas_error_maps_to_conflict() -> None:
+    """Verify GitHub's live concurrent ref-update message ('is at <sha> but expected <sha>') maps to GitHubConflictError."""
+    branch = "test/dy-auto-001-03-probe"
+    path = "11_Tests/sandbox_probes/live_cas_format.txt"
+
+    def ref_cas_handler(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
+        if m == "GET" and u.endswith(f"/git/ref/heads/{branch}"):
+            return _json_resp(200, {"object": {"sha": COMMIT_A, "type": "commit"}})
+        if m == "GET" and f"/contents/{path}" in u:
+            return _json_resp(404, {"message": "Not Found"})
+        if m == "POST" and u.endswith("/graphql"):
+            return _json_resp(
+                200,
+                {
+                    "data": None,
+                    "errors": [
+                        {
+                            "message": f"is at {COMMIT_B} but expected {COMMIT_A}",
+                        }
+                    ],
+                },
+            )
+        return _json_resp(404, {"message": "Not Found"})
+
+    adapter = GitHubAdapter(
+        _make_policy(),
+        token_provider=StaticTokenProvider(FAKE_SECRET),
+        transport=FakeTransport(ref_cas_handler),
+    )
+    with pytest.raises(GitHubConflictError, match="but expected"):
+        adapter.controlled_write_file(
+            branch=branch,
+            path=path,
+            content_bytes=b"concurrent ref cas\n",
+            commit_message="test live ref cas error mapping",
+            expected_branch_sha=COMMIT_A,
+            expected_file_sha=None,
+            operation_id="op-live-ref-cas-0001",
+        )
+
