@@ -128,6 +128,20 @@ class BoundTaskCandidate:
 
 
 @dataclass(frozen=True)
+class AuthoritativeVersionCheck:
+    """Authoritative latest-revision check bound to a fixed commit SHA."""
+
+    task_directory: str
+    authority_commit_sha: str
+    task_id: str
+    candidate_revision: int
+    latest_published_revision: int
+    is_latest: bool
+    matching_paths: tuple[str, ...]
+    higher_revision_paths: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
 class CandidateDiscoveryResult:
     """Complete fixed-commit discovery snapshot from Git Trees API."""
 
@@ -237,6 +251,10 @@ class TaskManager:
                     f"SIMULATED directory '{norm_dir}' is outside isolated simulated_task_prefixes."
                 )
         return norm_dir
+
+    def assert_file_namespace(self, path: str, namespace: TaskNamespace) -> str:
+        """Public namespace & path scope assertion for task files."""
+        return self._assert_file_namespace(path, namespace)
 
     def _assert_file_namespace(self, path: str, namespace: TaskNamespace) -> str:
         if not isinstance(namespace, TaskNamespace):
@@ -619,4 +637,139 @@ class TaskManager:
             completeness_verified=tree_listing.completeness_verified,
             candidates=tuple(candidates),
             rejected_files=tuple(rejected),
+        )
+
+    def verify_authoritative_task_version(
+        self,
+        *,
+        task_directory: str,
+        authority_commit_sha: str,
+        candidate: BoundTaskCandidate,
+    ) -> AuthoritativeVersionCheck:
+        """P1-03: Authoritatively determine latest published revision at a fixed CAS commit.
+
+        Fail-closed guarantees:
+        - Scans `task_directory` exclusively via fixed-commit Git Trees (`discover_candidates`)
+          at `authority_commit_sha` (which is bound to the exact GraphQL `expectedHeadOid`).
+        - If ANY `.json` file in `task_directory` is corrupt/invalid (so a newer revision
+          cannot be ruled out), fails closed with `TaskVersionConflictError`.
+        - If multiple files declare the same `(task_id, revision)` with differing content
+          (`content_sha256` or `blob_sha`), fails closed with `TaskVersionConflictError`.
+        - If the candidate's file at `authority_commit_sha` is missing or drifted from the
+          re-verified candidate content, fails closed with `TaskVersionConflictError`.
+        - Detects published-but-unclaimed higher revisions (`rev > candidate.revision`).
+        """
+        if candidate.namespace is not TaskNamespace.SIMULATED:
+            raise TaskNamespaceViolationError(
+                "Authoritative isolated claim version checks apply only to SIMULATED namespace."
+            )
+        if candidate.task_id is None or candidate.revision is None:
+            raise TaskVersionConflictError("Candidate missing task_id or revision.")
+
+        fixed_authority = self._assert_fixed_commit(authority_commit_sha)
+        checked_dir = self._assert_directory_namespace(
+            task_directory, TaskNamespace.SIMULATED
+        )
+        if not candidate.binding.task_path.startswith(checked_dir + "/"):
+            raise TaskNamespaceViolationError(
+                f"Candidate path '{candidate.binding.task_path}' is outside authoritative "
+                f"task directory '{checked_dir}/'."
+            )
+
+        try:
+            disc = self.discover_candidates(
+                checked_dir,
+                commit_sha=fixed_authority,
+                namespace=TaskNamespace.SIMULATED,
+            )
+        except Exception as err:
+            raise TaskVersionConflictError(
+                f"Unable to verify authoritative latest revision in '{checked_dir}'@"
+                f"{fixed_authority[:8]}: {err}"
+            ) from err
+
+        # Fail closed if any JSON task file in the authoritative directory failed validation
+        rejected_json = [
+            (p, reason)
+            for p, reason in disc.rejected_files
+            if p.lower().endswith(".json")
+        ]
+        if rejected_json:
+            detail = "; ".join(f"{p}: {r}" for p, r in rejected_json)
+            raise TaskVersionConflictError(
+                f"Cannot confirm authoritative latest revision in '{checked_dir}'@"
+                f"{fixed_authority[:8]} due to invalid/unverifiable JSON task file(s): {detail}"
+            )
+
+        same_id_candidates = [
+            c
+            for c in disc.candidates
+            if c.schema_valid
+            and c.task_id == candidate.task_id
+            and c.revision is not None
+        ]
+        if not same_id_candidates:
+            raise TaskVersionConflictError(
+                f"Task '{candidate.task_id}' not found in authoritative directory "
+                f"'{checked_dir}'@{fixed_authority[:8]}."
+            )
+
+        # Check duplicate (task_id, revision) with differing content across the directory
+        same_key_candidates = [
+            c for c in same_id_candidates if c.revision == candidate.revision
+        ]
+        if not same_key_candidates:
+            raise TaskVersionConflictError(
+                f"Candidate '{candidate.task_id}@r{candidate.revision}' is absent from "
+                f"authoritative snapshot '{checked_dir}'@{fixed_authority[:8]}."
+            )
+
+        distinct_hashes = {
+            (c.binding.blob_sha, c.binding.content_sha256) for c in same_key_candidates
+        }
+        if len(distinct_hashes) > 1:
+            paths = ", ".join(c.binding.task_path for c in same_key_candidates)
+            raise TaskVersionConflictError(
+                f"Conflicting content detected for identical key '{candidate.task_id}@r{candidate.revision}' "
+                f"in authoritative directory ({paths})."
+            )
+
+        # Ensure candidate's exact bound path and content match the authoritative snapshot
+        matched_exact_path = [
+            c
+            for c in same_key_candidates
+            if c.binding.task_path == candidate.binding.task_path
+        ]
+        if not matched_exact_path:
+            raise TaskVersionConflictError(
+                f"Candidate file '{candidate.binding.task_path}' not present at authoritative "
+                f"commit {fixed_authority[:8]}."
+            )
+        auth_cand = matched_exact_path[0]
+        if (
+            auth_cand.binding.blob_sha != candidate.binding.blob_sha
+            or auth_cand.binding.content_sha256 != candidate.binding.content_sha256
+        ):
+            raise TaskVersionConflictError(
+                f"Task content drifted for '{candidate.binding.task_path}' between candidate commit "
+                f"{candidate.binding.task_commit_sha[:8]} and authoritative commit {fixed_authority[:8]}."
+            )
+
+        # Check all revisions for this task_id (even unclaimed higher revisions!)
+        latest_rev = max(int(c.revision) for c in same_id_candidates if c.revision is not None)
+        higher_paths = tuple(
+            c.binding.task_path
+            for c in same_id_candidates
+            if c.revision is not None and c.revision > candidate.revision
+        )
+
+        return AuthoritativeVersionCheck(
+            task_directory=checked_dir,
+            authority_commit_sha=fixed_authority,
+            task_id=candidate.task_id,
+            candidate_revision=candidate.revision,
+            latest_published_revision=latest_rev,
+            is_latest=(candidate.revision >= latest_rev),
+            matching_paths=tuple(c.binding.task_path for c in same_key_candidates),
+            higher_revision_paths=higher_paths,
         )

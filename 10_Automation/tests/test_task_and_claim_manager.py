@@ -916,3 +916,564 @@ def test_13_stage4_safety_switches_and_stop_gate_invariants() -> None:
     ):
         assert not hasattr(IsolatedClaimManager, forbidden_attr)
         assert not hasattr(TaskManager, forbidden_attr)
+
+
+# =====================================================================
+# DY-DEV-001-04-R1 V1.0 Security Hardening & Fault Injection Tests
+# =====================================================================
+
+
+def test_r1_p0_01_forged_candidate_formal_disguise_non_initial_status_and_no_bypass() -> None:
+    from adapters.github_adapter import compute_sha256
+    from core.task_manager import BoundTaskCandidate, TaskVersionBinding
+
+    server = InMemoryGitHubServer()
+    completed_bytes = _valid_engineering_task("DY-DEV-904-11", revision=1, status="COMPLETED")
+    invalid_schema_doc = json.loads(_valid_engineering_task("DY-DEV-904-12", revision=1).decode())
+    invalid_schema_doc["extra_forged_field"] = True
+    invalid_bytes = json.dumps(invalid_schema_doc).encode("utf-8")
+    formal_bytes = _valid_engineering_task("DY-DEV-001-04", revision=1, status="PENDING")
+
+    h0 = server.commit_files(
+        ISOLATED_BRANCH,
+        {
+            f"{SIM_TASK_DIR}/DY-DEV-904-11.task.json": completed_bytes,
+            f"{SIM_TASK_DIR}/DY-DEV-904-12.task.json": invalid_bytes,
+            "04_Production_Tasks/DY-DEV-001-04.task.json": formal_bytes,
+        },
+    )
+    adapter = _make_adapter(server)
+    cm = IsolatedClaimManager(
+        adapter,
+        claim_branch=ISOLATED_BRANCH,
+        claim_directory=SIM_CLAIM_DIR,
+        executor_id="executor-r1-sec",
+    )
+
+    # 1. Attempting to pass removed bypass parameter verify_task_snapshot=False MUST raise TypeError
+    forged_completed = BoundTaskCandidate(
+        namespace=TaskNamespace.SIMULATED,
+        task_type=CandidateTaskType.ENGINEERING_JSON,
+        task_kind="engineering",
+        task_id="DY-DEV-904-11",
+        revision=1,
+        status="PENDING",  # Forged! Remote file is COMPLETED
+        binding=TaskVersionBinding(
+            repo="2199209986/DouyinAIStudio",
+            task_path=f"{SIM_TASK_DIR}/DY-DEV-904-11.task.json",
+            task_commit_sha=h0,
+            blob_sha=compute_git_blob_sha(completed_bytes),
+            content_sha256=compute_sha256(completed_bytes),
+        ),
+        schema_valid=True,
+        formal_authorized=False,
+        isolated_claim_eligible=True,
+    )
+    with pytest.raises(TypeError):
+        cm.claim_task(forged_completed, verify_task_snapshot=False)  # type: ignore[call-arg]
+
+    # 2. Forged non-initial status (remote is COMPLETED, caller faked PENDING) MUST be rejected!
+    with pytest.raises(ClaimAuthorizationError, match="NOT eligible"):
+        cm.claim_task(forged_completed)
+
+    # 3. Forged invalid-schema candidate (caller faked schema_valid=True) MUST be rejected!
+    forged_invalid_schema = BoundTaskCandidate(
+        namespace=TaskNamespace.SIMULATED,
+        task_type=CandidateTaskType.ENGINEERING_JSON,
+        task_kind="engineering",
+        task_id="DY-DEV-904-12",
+        revision=1,
+        status="PENDING",
+        binding=TaskVersionBinding(
+            repo="2199209986/DouyinAIStudio",
+            task_path=f"{SIM_TASK_DIR}/DY-DEV-904-12.task.json",
+            task_commit_sha=h0,
+            blob_sha=compute_git_blob_sha(invalid_bytes),
+            content_sha256=compute_sha256(invalid_bytes),
+        ),
+        schema_valid=True,
+        formal_authorized=False,
+        isolated_claim_eligible=True,
+    )
+    with pytest.raises(TaskValidationError):
+        cm.claim_task(forged_invalid_schema)
+
+    # 4. Formal path disguised with namespace=SIMULATED MUST be rejected!
+    forged_formal_path = BoundTaskCandidate(
+        namespace=TaskNamespace.SIMULATED,
+        task_type=CandidateTaskType.ENGINEERING_JSON,
+        task_kind="engineering",
+        task_id="DY-DEV-001-04",
+        revision=1,
+        status="PENDING",
+        binding=TaskVersionBinding(
+            repo="2199209986/DouyinAIStudio",
+            task_path="04_Production_Tasks/DY-DEV-001-04.task.json",
+            task_commit_sha=h0,
+            blob_sha=compute_git_blob_sha(formal_bytes),
+            content_sha256=compute_sha256(formal_bytes),
+        ),
+        schema_valid=True,
+        formal_authorized=False,
+        isolated_claim_eligible=True,
+    )
+    with pytest.raises(TaskNamespaceViolationError):
+        cm.claim_task(forged_formal_path)
+    assert server.branches[ISOLATED_BRANCH] == h0
+
+
+def test_r1_p0_02_real_transport_requires_durable_journal() -> None:
+    from adapters.github_adapter import GhCliApiTransport, UrllibHttpTransport
+    from core.claim_manager import ClaimJournalError
+
+    policy = GitHubScopePolicy(
+        owner="2199209986",
+        repo="DouyinAIStudio",
+        allowed_read_branches=frozenset({"main", ISOLATED_BRANCH}),
+        allowed_write_branches=frozenset({ISOLATED_BRANCH}),
+        allowed_read_prefixes=("04_Production_Tasks/", "11_Tests/"),
+        allowed_write_prefixes=("11_Tests/sandbox_probes/",),
+    )
+    for real_transport in (GhCliApiTransport(), UrllibHttpTransport()):
+        real_adapter = GitHubAdapter(policy, transport=real_transport)
+        with pytest.raises(ClaimJournalError, match="durable file-backed"):
+            IsolatedClaimManager(
+                real_adapter,
+                claim_branch=ISOLATED_BRANCH,
+                claim_directory=SIM_CLAIM_DIR,
+                executor_id="executor-live-check",
+            )
+
+
+def test_r1_p0_02_crash_at_pending_before_send_freezes_after_restart_and_reconciles(
+    tmp_path: Path,
+) -> None:
+    server = InMemoryGitHubServer()
+    h0 = server.commit_files(
+        ISOLATED_BRANCH,
+        {f"{SIM_TASK_DIR}/DY-DEV-904-20.task.json": _valid_engineering_task("DY-DEV-904-20", 1)},
+    )
+    journal_file = tmp_path / "durable_crash_journal.json"
+    tm = TaskManager(_make_adapter(server))
+    cand = tm.load_and_bind_task(
+        f"{SIM_TASK_DIR}/DY-DEV-904-20.task.json",
+        commit_sha=h0,
+        namespace=TaskNamespace.SIMULATED,
+    )
+
+    # Simulate abrupt process crash (BaseException / SystemExit) AFTER PENDING_BEFORE_SEND
+    # was atomically persisted and AFTER server committed, BEFORE client updated journal!
+    def power_loss_after_server_commit(
+        srv: InMemoryGitHubServer, gql_input: dict[str, Any]
+    ) -> HttpResponse | None:
+        add = gql_input["fileChanges"]["additions"][0]
+        msg = f"{gql_input['message']['headline']}\n\n{gql_input['message']['body']}"
+        srv.commit_files(
+            ISOLATED_BRANCH,
+            {add["path"]: base64.b64decode(add["contents"])},
+            message=msg,
+        )
+        raise SystemExit("Simulated sudden power loss after GraphQL commit")
+
+    server.gql_hook = power_loss_after_server_commit
+    cm_before_crash = IsolatedClaimManager(
+        _make_adapter(server),
+        claim_branch=ISOLATED_BRANCH,
+        claim_directory=SIM_CLAIM_DIR,
+        executor_id="executor-crash-1",
+        journal=ClaimAttemptJournal(journal_file),
+    )
+    with pytest.raises(SystemExit):
+        cm_before_crash.claim_task(cand, operation_id="op-crash-pending-001")
+
+    # Restart with a brand-new manager loading the durable journal file!
+    server.gql_hook = None
+    reloaded_journal = ClaimAttemptJournal(journal_file)
+    unresolved = reloaded_journal.list_unresolved_attempts()
+    assert len(unresolved) == 1
+    assert unresolved[0].operation_id == "op-crash-pending-001"
+    assert unresolved[0].state == "PENDING_BEFORE_SEND"
+
+    cm_after_restart = IsolatedClaimManager(
+        _make_adapter(server),
+        claim_branch=ISOLATED_BRANCH,
+        claim_directory=SIM_CLAIM_DIR,
+        executor_id="executor-crash-1",
+        journal=reloaded_journal,
+    )
+    # Default-frozen after restart: MUST block any new claim attempt!
+    with pytest.raises(ClaimFrozenError, match="PENDING_BEFORE_SEND"):
+        cm_after_restart.claim_task(cand)
+
+    # Explicit reconciliation proves our exact Operation-Id committed before power loss
+    rec = cm_after_restart.reconcile_frozen_claim("op-crash-pending-001")
+    assert rec.outcome is ClaimOutcome.CLAIMED_VERIFIED_BY_OP_ID
+    assert rec.frozen is False
+    assert rec.auto_retry_allowed is False
+    assert rec.execution_triggered is False
+    assert reloaded_journal.list_unresolved_attempts() == ()
+
+
+def test_r1_p0_02_journal_corruption_interrupted_write_and_duplicate_op_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import core.claim_manager as cm_mod
+    from core.claim_manager import (
+        ClaimJournalCorruptError,
+        ClaimJournalError,
+        DuplicateOperationIdError,
+        PendingClaimAttempt,
+    )
+
+    journal_file = tmp_path / "atomic_journal.json"
+    j = ClaimAttemptJournal(journal_file)
+    first = PendingClaimAttempt(
+        operation_id="op-unique-hist-0001",
+        claim_key="DY-DEV-904-21@r1",
+        task_id="DY-DEV-904-21",
+        revision=1,
+        executor_id="executor-j1",
+        claim_branch=ISOLATED_BRANCH,
+        claim_path=f"{SIM_CLAIM_DIR}/DY-DEV-904-21__rev1.claim.json",
+        expected_branch_sha="a" * 40,
+        payload_sha256="b" * 64,
+        created_at="2026-12-25T04:00:00Z",
+        state="CLAIMED",
+    )
+    j.record_new(first)
+
+    # 1. Duplicate operation_id MUST NOT overwrite history!
+    with pytest.raises(DuplicateOperationIdError):
+        j.record_new(first)
+
+    # 2. Interrupted atomic persistence (os.replace fails) leaves original journal intact!
+    def fail_replace(src: Any, dst: Any) -> None:
+        raise OSError("Simulated disk I/O interruption during os.replace")
+
+    monkeypatch.setattr(cm_mod.os, "replace", fail_replace)
+    second = PendingClaimAttempt(
+        operation_id="op-unique-hist-0002",
+        claim_key="DY-DEV-904-22@r1",
+        task_id="DY-DEV-904-22",
+        revision=1,
+        executor_id="executor-j1",
+        claim_branch=ISOLATED_BRANCH,
+        claim_path=f"{SIM_CLAIM_DIR}/DY-DEV-904-22__rev1.claim.json",
+        expected_branch_sha="a" * 40,
+        payload_sha256="c" * 64,
+        created_at="2026-12-25T04:01:00Z",
+        state="PENDING_BEFORE_SEND",
+    )
+    with pytest.raises(ClaimJournalError, match="Atomic journal persistence failed"):
+        j.record_new(second)
+
+    monkeypatch.undo()
+    # Original journal file still intact with ONLY first record (no partial corruption!)
+    reloaded = ClaimAttemptJournal(journal_file)
+    assert [a.operation_id for a in reloaded.all_attempts()] == ["op-unique-hist-0001"]
+
+    # 3. Corrupted / checksum-tampered journal file MUST fail closed!
+    bad_file = tmp_path / "corrupt_journal.json"
+    bad_file.write_text('{"schema_version": "1.0", "journal_sha256": "deadbeef", "attempts": {}}', encoding="utf-8")
+    with pytest.raises(ClaimJournalCorruptError, match="checksum mismatch"):
+        ClaimAttemptJournal(bad_file)
+
+    trunc_file = tmp_path / "truncated_journal.json"
+    trunc_file.write_text('{"schema_version": "1.0", "attempts": {', encoding="utf-8")
+    with pytest.raises(ClaimJournalCorruptError):
+        ClaimAttemptJournal(trunc_file)
+
+
+def test_r1_p0_02_http_5xx_readback_mismatch_and_post_conflict_query_failure_all_freeze(
+    tmp_path: Path,
+) -> None:
+    # A. HTTP 503 during GraphQL claim -> UNKNOWN_FROZEN
+    server_5xx = InMemoryGitHubServer()
+    h0 = server_5xx.commit_files(
+        ISOLATED_BRANCH,
+        {f"{SIM_TASK_DIR}/DY-DEV-904-25.task.json": _valid_engineering_task("DY-DEV-904-25", 1)},
+    )
+    cand_5xx = TaskManager(_make_adapter(server_5xx)).load_and_bind_task(
+        f"{SIM_TASK_DIR}/DY-DEV-904-25.task.json", commit_sha=h0, namespace=TaskNamespace.SIMULATED
+    )
+    server_5xx.gql_hook = lambda srv, inp: InMemoryGitHubServer._json_resp(
+        503, {"message": "Service Unavailable"}
+    )
+    j_5xx = ClaimAttemptJournal(tmp_path / "j_5xx.json")
+    cm_5xx = IsolatedClaimManager(
+        _make_adapter(server_5xx),
+        claim_branch=ISOLATED_BRANCH,
+        claim_directory=SIM_CLAIM_DIR,
+        executor_id="executor-5xx",
+        journal=j_5xx,
+    )
+    res_5xx = cm_5xx.claim_task(cand_5xx, operation_id="op-err-503-00001")
+    assert res_5xx.outcome is ClaimOutcome.UNKNOWN_FROZEN
+    assert res_5xx.frozen is True
+    assert res_5xx.auto_retry_allowed is False
+    assert j_5xx.get("op-err-503-00001").state == "UNKNOWN_FROZEN"
+
+    # B. Post-write read-back failure (returned commit message lacks exact Operation-Id) -> UNKNOWN_FROZEN
+    server_rb = InMemoryGitHubServer()
+    h_rb = server_rb.commit_files(
+        ISOLATED_BRANCH,
+        {f"{SIM_TASK_DIR}/DY-DEV-904-26.task.json": _valid_engineering_task("DY-DEV-904-26", 1)},
+    )
+    cand_rb = TaskManager(_make_adapter(server_rb)).load_and_bind_task(
+        f"{SIM_TASK_DIR}/DY-DEV-904-26.task.json", commit_sha=h_rb, namespace=TaskNamespace.SIMULATED
+    )
+
+    def bad_readback_hook(srv: InMemoryGitHubServer, inp: dict[str, Any]) -> HttpResponse:
+        add = inp["fileChanges"]["additions"][0]
+        # Commit lands with stripped Operation-Id -> post-write read-back raises GitHubReadbackMismatchError!
+        oid = srv.commit_files(
+            ISOLATED_BRANCH,
+            {add["path"]: base64.b64decode(add["contents"])},
+            message="stripped trailer message",
+        )
+        return InMemoryGitHubServer._json_resp(
+            200, {"data": {"createCommitOnBranch": {"commit": {"oid": oid, "message": "stripped"}}}}
+        )
+
+    server_rb.gql_hook = bad_readback_hook
+    j_rb = ClaimAttemptJournal(tmp_path / "j_rb.json")
+    cm_rb = IsolatedClaimManager(
+        _make_adapter(server_rb),
+        claim_branch=ISOLATED_BRANCH,
+        claim_directory=SIM_CLAIM_DIR,
+        executor_id="executor-rb",
+        journal=j_rb,
+    )
+    res_rb = cm_rb.claim_task(cand_rb, operation_id="op-err-readback-01")
+    assert res_rb.outcome is ClaimOutcome.UNKNOWN_FROZEN
+    assert res_rb.frozen is True
+    assert res_rb.auto_retry_allowed is False
+    assert j_rb.get("op-err-readback-01").state == "UNKNOWN_FROZEN"
+
+    # C. Conflict followed by post-conflict remote query failure -> UNKNOWN_FROZEN
+    server_cf = InMemoryGitHubServer()
+    h_cf = server_cf.commit_files(
+        ISOLATED_BRANCH,
+        {f"{SIM_TASK_DIR}/DY-DEV-904-27.task.json": _valid_engineering_task("DY-DEV-904-27", 1)},
+    )
+    cand_cf = TaskManager(_make_adapter(server_cf)).load_and_bind_task(
+        f"{SIM_TASK_DIR}/DY-DEV-904-27.task.json", commit_sha=h_cf, namespace=TaskNamespace.SIMULATED
+    )
+    fail_next_get_ref = {"armed": False}
+    orig_request = server_cf.request
+
+    def flaky_after_conflict(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None = None, timeout: float = 15.0
+    ) -> HttpResponse:
+        if fail_next_get_ref["armed"] and method == "GET" and "/git/ref/heads/" in url:
+            raise GitHubTimeoutError("Timeout during post-conflict get_ref")
+        return orig_request(method, url, headers, body, timeout)
+
+    def stale_then_arm(srv: InMemoryGitHubServer, inp: dict[str, Any]) -> HttpResponse:
+        fail_next_get_ref["armed"] = True
+        return InMemoryGitHubServer._json_resp(
+            200,
+            {"data": None, "errors": [{"type": "STALE_DATA", "message": "Expected branch to point to ..."}]},
+        )
+
+    server_cf.gql_hook = stale_then_arm
+    server_cf.request = flaky_after_conflict  # type: ignore[method-assign]
+    j_cf = ClaimAttemptJournal(tmp_path / "j_cf.json")
+    cm_cf = IsolatedClaimManager(
+        _make_adapter(server_cf),
+        claim_branch=ISOLATED_BRANCH,
+        claim_directory=SIM_CLAIM_DIR,
+        executor_id="executor-cf",
+        journal=j_cf,
+    )
+    res_cf = cm_cf.claim_task(cand_cf, operation_id="op-err-postcf-001")
+    assert res_cf.outcome is ClaimOutcome.UNKNOWN_FROZEN
+    assert res_cf.frozen is True
+    assert res_cf.auto_retry_allowed is False
+    assert j_cf.get("op-err-postcf-001").state == "UNKNOWN_FROZEN"
+
+
+def test_r1_p1_03_unclaimed_higher_revision_and_same_rev_content_conflict_rejected() -> None:
+    # A. Higher revision published (UNCLAIMED) -> old revision rejected WITHOUT known_latest_revision hint!
+    server = InMemoryGitHubServer()
+    h0 = server.commit_files(
+        ISOLATED_BRANCH,
+        {
+            f"{SIM_TASK_DIR}/DY-DEV-904-30_r1.task.json": _valid_engineering_task("DY-DEV-904-30", revision=1),
+            f"{SIM_TASK_DIR}/DY-DEV-904-30_r2.task.json": _valid_engineering_task("DY-DEV-904-30", revision=2),
+        },
+    )
+    adapter = _make_adapter(server)
+    tm = TaskManager(adapter)
+    cand_r1 = tm.load_and_bind_task(
+        f"{SIM_TASK_DIR}/DY-DEV-904-30_r1.task.json", commit_sha=h0, namespace=TaskNamespace.SIMULATED
+    )
+    cm = IsolatedClaimManager(
+        adapter,
+        claim_branch=ISOLATED_BRANCH,
+        claim_directory=SIM_CLAIM_DIR,
+        executor_id="executor-ver-auth",
+    )
+    # Note: rev 2 is NOT claimed AND no known_latest_revision hint is passed!
+    res = cm.claim_task(cand_r1)
+    assert res.outcome is ClaimOutcome.STALE_REVISION_REJECTED
+    assert res.existing_claim is None
+    assert "unclaimed" in res.detail.lower()
+    assert server.branches[ISOLATED_BRANCH] == h0
+
+    # B. Same (task_id, revision) appearing in two files with DIFFERENT content -> TaskVersionConflictError!
+    server_dup = InMemoryGitHubServer()
+    t1 = _valid_engineering_task("DY-DEV-904-31", revision=1)
+    t2_obj = json.loads(t1.decode("utf-8"))
+    t2_obj["objective"] = "Conflicting different objective for same task_id and revision!"
+    t2 = (json.dumps(t2_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    h_dup = server_dup.commit_files(
+        ISOLATED_BRANCH,
+        {
+            f"{SIM_TASK_DIR}/DY-DEV-904-31_a.task.json": t1,
+            f"{SIM_TASK_DIR}/DY-DEV-904-31_b.task.json": t2,
+        },
+    )
+    ad_dup = _make_adapter(server_dup)
+    cand_dup = TaskManager(ad_dup).load_and_bind_task(
+        f"{SIM_TASK_DIR}/DY-DEV-904-31_a.task.json", commit_sha=h_dup, namespace=TaskNamespace.SIMULATED
+    )
+    cm_dup = IsolatedClaimManager(
+        ad_dup, claim_branch=ISOLATED_BRANCH, claim_directory=SIM_CLAIM_DIR, executor_id="executor-ver-dup"
+    )
+    with pytest.raises(TaskVersionConflictError, match="Conflicting content"):
+        cm_dup.claim_task(cand_dup)
+
+    # C. Corrupt/unverifiable JSON in authoritative task directory -> cannot confirm latest -> FAIL CLOSED!
+    server_bad = InMemoryGitHubServer()
+    h_bad = server_bad.commit_files(
+        ISOLATED_BRANCH,
+        {
+            f"{SIM_TASK_DIR}/DY-DEV-904-32.task.json": _valid_engineering_task("DY-DEV-904-32", revision=1),
+            f"{SIM_TASK_DIR}/mystery_corrupt.task.json": b"{corrupt json",
+        },
+    )
+    ad_bad = _make_adapter(server_bad)
+    cand_bad = TaskManager(ad_bad).load_and_bind_task(
+        f"{SIM_TASK_DIR}/DY-DEV-904-32.task.json", commit_sha=h_bad, namespace=TaskNamespace.SIMULATED
+    )
+    cm_bad = IsolatedClaimManager(
+        ad_bad, claim_branch=ISOLATED_BRANCH, claim_directory=SIM_CLAIM_DIR, executor_id="executor-ver-bad"
+    )
+    with pytest.raises(TaskVersionConflictError, match="Cannot confirm authoritative latest revision"):
+        cm_bad.claim_task(cand_bad)
+
+
+@pytest.mark.parametrize(
+    "mutator_name,mutator",
+    [
+        ("unknown_field", lambda d: d.__setitem__("unknown_extra", "evil")),
+        ("bool_as_int_revision", lambda d: d.__setitem__("revision", True)),
+        ("str_revision", lambda d: d.__setitem__("revision", "1")),
+        ("bad_datetime", lambda d: d.__setitem__("claimed_at", "2026-99-99T99:99:99Z")),
+        ("bad_sha256", lambda d: d.__setitem__("task_content_sha256", "not-64-hex")),
+        ("bad_status", lambda d: d.__setitem__("claim_status", "AUTHORIZED_FORMAL")),
+        ("formal_auth_true", lambda d: d.__setitem__("formal_execution_authorized", True)),
+        ("wrong_repo", lambda d: d.__setitem__("repo", "attacker/other-repo")),
+        ("formal_task_path", lambda d: d.__setitem__("task_path", "04_Production_Tasks/DY-DEV-001-04.task.json")),
+        ("kind_id_mismatch", lambda d: d.__setitem__("task_kind", "work")),
+    ],
+)
+def test_r1_p1_04_corrupt_or_forged_claim_record_stops_recovery_and_claiming(
+    mutator_name: str, mutator: Any
+) -> None:
+    from adapters.github_adapter import compute_sha256
+    from core.claim_manager import ClaimRecordCorruptError
+
+    server = InMemoryGitHubServer()
+    t_bytes = _valid_engineering_task("DY-DEV-904-40", revision=1)
+    h_seed = server.commit_files(
+        ISOLATED_BRANCH,
+        {f"{SIM_TASK_DIR}/DY-DEV-904-40.task.json": t_bytes},
+    )
+    base_claim: dict[str, Any] = {
+        "schema_version": "1.0",
+        "namespace": "simulated",
+        "claim_key": "DY-DEV-904-40@r1",
+        "repo": "2199209986/DouyinAIStudio",
+        "task_id": "DY-DEV-904-40",
+        "task_kind": "engineering",
+        "revision": 1,
+        "task_path": f"{SIM_TASK_DIR}/DY-DEV-904-40.task.json",
+        "task_commit_sha": h_seed,
+        "task_blob_sha": compute_git_blob_sha(t_bytes),
+        "task_content_sha256": compute_sha256(t_bytes),
+        "executor_id": "executor-forger",
+        "operation_id": "op-forged-rec-0001",
+        "claimed_at": "2026-12-25T04:00:00Z",
+        "claim_status": "CLAIMED_ISOLATED_PROTOTYPE",
+        "formal_execution_authorized": False,
+    }
+    mutator(base_claim)
+
+    h_corrupt = server.commit_files(
+        ISOLATED_BRANCH,
+        {
+            f"{SIM_CLAIM_DIR}/DY-DEV-904-40__rev1.claim.json": json.dumps(base_claim).encode("utf-8"),
+        },
+    )
+    adapter = _make_adapter(server)
+    cm = IsolatedClaimManager(
+        adapter, claim_branch=ISOLATED_BRANCH, claim_directory=SIM_CLAIM_DIR, executor_id="executor-audit"
+    )
+    # Batch recovery MUST fail closed on corrupt record (never ignore!)
+    with pytest.raises(ClaimRecordCorruptError):
+        cm.recover_all_claims(ref=h_corrupt)
+
+    # Claiming MUST also stop and fail closed (never treat corrupt claim as non-existent!)
+    cand = TaskManager(adapter).load_and_bind_task(
+        f"{SIM_TASK_DIR}/DY-DEV-904-40.task.json", commit_sha=h_corrupt, namespace=TaskNamespace.SIMULATED
+    )
+    with pytest.raises(ClaimRecordCorruptError):
+        cm.claim_task(cand)
+
+
+def test_r1_p1_04_mismatched_claim_filename_stops_batch_recovery() -> None:
+    from adapters.github_adapter import compute_sha256
+    from core.claim_manager import ClaimRecordCorruptError
+
+    server = InMemoryGitHubServer()
+    t_bytes = _valid_engineering_task("DY-DEV-904-41", revision=1)
+    h_seed = server.commit_files(
+        ISOLATED_BRANCH,
+        {f"{SIM_TASK_DIR}/DY-DEV-904-41.task.json": t_bytes},
+    )
+    valid_rec = {
+        "schema_version": "1.0",
+        "namespace": "simulated",
+        "claim_key": "DY-DEV-904-41@r1",
+        "repo": "2199209986/DouyinAIStudio",
+        "task_id": "DY-DEV-904-41",
+        "task_kind": "engineering",
+        "revision": 1,
+        "task_path": f"{SIM_TASK_DIR}/DY-DEV-904-41.task.json",
+        "task_commit_sha": h_seed,
+        "task_blob_sha": compute_git_blob_sha(t_bytes),
+        "task_content_sha256": compute_sha256(t_bytes),
+        "executor_id": "executor-valid",
+        "operation_id": "op-mismatch-fn-0001",
+        "claimed_at": "2026-12-25T04:00:00Z",
+        "claim_status": "CLAIMED_ISOLATED_PROTOTYPE",
+        "formal_execution_authorized": False,
+    }
+    # Stored under WRONG filename DY-DEV-904-99__rev1.claim.json -> MUST fail closed!
+    h_bad_fn = server.commit_files(
+        ISOLATED_BRANCH,
+        {
+            f"{SIM_CLAIM_DIR}/DY-DEV-904-99__rev1.claim.json": json.dumps(valid_rec).encode("utf-8"),
+        },
+    )
+    cm = IsolatedClaimManager(
+        _make_adapter(server),
+        claim_branch=ISOLATED_BRANCH,
+        claim_directory=SIM_CLAIM_DIR,
+        executor_id="executor-audit",
+    )
+    with pytest.raises(ClaimRecordCorruptError, match="Claim filename"):
+        cm.recover_all_claims(ref=h_bad_fn)
+

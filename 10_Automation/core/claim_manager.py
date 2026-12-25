@@ -1,23 +1,39 @@
-"""Isolated Unique Task Claim Manager using GraphQL atomic expectedHeadOid CAS.
+"""Isolated Unique Task Claim Manager using GraphQL atomic expectedHeadOid CAS (DY-DEV-001-04-R1 V1.0).
 
-Implements DY-DEV-001-04 V1.0 Stage 4 isolated claiming prototype:
-- Unique claim key: `(task_id, revision)` stored deterministically under an isolated
-  test directory on an isolated test branch (NEVER `main` or formal directories).
-- Strictly refuses claiming `TaskNamespace.FORMAL` tasks, Markdown dispatches,
-  invalid-schema tasks, or tasks with stale/obsolete revisions.
-- Persists `PendingClaimIntent` with pre-generated `operation_id` BEFORE dispatching
-  any GraphQL `createCommitOnBranch` mutation.
-- Enforces create-only atomic CAS (`expectedHeadOid` + `expected_file_sha=None`):
-  - Never overwrites an existing claim.
-  - On concurrent race (`GitHubConflictError`), re-reads remote branch HEAD and existing
-    claim record to report exact winner without blind retry.
-  - On timeout/network failure (`GitHubTimeoutError`/`GitHubNetworkError`), FREEZES the
-    claim key in `UNKNOWN_FROZEN` state (`auto_retry_allowed=False`) until explicitly
-    reconciled via exact standalone-line `Operation-Id` + parent commit + content SHA-256.
-- Supports restart recovery: a freshly initialized `IsolatedClaimManager` reads existing
-  claim records from the isolated test branch via fixed-commit Git Trees API.
+R1 Security & Durability Guarantees:
+- P0-01 (Mandatory Entry Re-Verification): Removes all optional snapshot bypasses
+  (no `verify_task_snapshot=False`). Every `claim_task()` call unconditionally re-loads
+  the fixed-commit task via `TaskManager.load_and_bind_task(..., namespace=SIMULATED,
+  strict_schema=True)` and bases every eligibility & claim decision solely on the
+  re-verified candidate (never trusting caller-constructed `BoundTaskCandidate` fields).
+- P0-02 (Durable Atomic Operation Journal & Default Freeze on Unresolved Intents):
+  - Real GitHub transports (`GhCliApiTransport`, `UrllibHttpTransport`) MUST supply a
+    durable file-backed `ClaimAttemptJournal(journal_path=...)`; in-memory journals are
+    rejected for real remote writes.
+  - Journal persists atomically (`temp file -> flush -> fsync -> os.replace`) under a
+    cross-process advisory lockfile + in-process RLock, protected by a SHA-256 checksum
+    envelope; corrupt/truncated journals fail closed with `ClaimJournalCorruptError`.
+  - `record_new()` forbids duplicate `operation_id` overwrite (`DuplicateOperationIdError`).
+  - ALL unresolved states (`PENDING_BEFORE_SEND` after crash/power-loss AND
+    `UNKNOWN_FROZEN` after timeout/network/5xx/readback/post-conflict-query failures)
+    default-freeze the claim key across restarts until explicitly reconciled.
+  - Scope limitation explicitly bounded: local journal freezing protects single-process
+    and same-host processes sharing `journal_path`, NOT cross-machine global freezing.
+- P1-03 (Authoritative Task Version Identification):
+  - Scans the isolated task directory at the EXACT `expected_branch_sha` CAS precondition
+    via `TaskManager.verify_authoritative_task_version(...)`.
+  - Rejects obsolete revisions whenever a higher revision is published (even if unclaimed!),
+    rejects conflicting content for the same `(task_id, revision)`, and fails closed if
+    the authoritative latest revision cannot be verified.
+- P1-04 (Strict Claim Record Schema & Binding Verification):
+  - Validates every remote claim JSON against Draft 2020-12 `claim_record_schema.json`
+    with `FormatChecker` (`additionalProperties: false`, strict types, RFC 3339 timestamps,
+    exact SHA formats, `formal_execution_authorized: false`).
+  - Verifies repo ownership, isolated simulated `task_path`, `task_kind` <-> `task_id`
+    namespace match, and exact filename consistency (`<task_id>__rev<revision>.claim.json`).
+  - Batch recovery (`recover_all_claims`) fails closed on ANY corrupt/forged record.
 
-Stage 4 hard stop-gate:
+Stage 4 Hard Stop-Gate:
 - NO lease renewal, NO lease expiry takeover, NO Python Worker, NO scheduler,
   NO GPT/Antigravity auto-wakeup, NO formal auto-claim/execution, NO Douyin publishing.
 - `execution_triggered` is ALWAYS `False` and `formal_execution_authorized` is ALWAYS `False`.
@@ -25,30 +41,47 @@ Stage 4 hard stop-gate:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import threading
+import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
+
+from jsonschema import Draft202012Validator
 
 from adapters.github_adapter import (
     OPERATION_ID_PATTERN,
     SHA40_PATTERN,
+    GhCliApiTransport,
     GitHubAdapter,
+    GitHubAdapterError,
     GitHubConflictError,
     GitHubNetworkError,
     GitHubNotFoundError,
+    GitHubReadbackMismatchError,
+    GitHubServerError,
     GitHubTimeoutError,
     PendingWriteIntent,
     UnknownWriteReconciliation,
+    UrllibHttpTransport,
     compute_sha256,
     generate_operation_id,
     normalize_repo_path,
 )
 
 from .safety import RuntimeSafetyConfig
+from .schema_validator import (
+    ENGINEERING_TASK_ID_PATTERN,
+    WORK_ID_PATTERN,
+)
 from .task_manager import (
     BoundTaskCandidate,
     CandidateTaskType,
@@ -61,6 +94,24 @@ STAGE_4_ISOLATED_CLAIM_ONLY: bool = True
 EXECUTOR_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
 CLAIM_FILENAME_SUFFIX = ".claim.json"
 
+# Any intent still in either state after crash or uncertain error freezes the key by default
+UNRESOLVED_FREEZING_STATES: frozenset[str] = frozenset(
+    {"PENDING_BEFORE_SEND", "UNKNOWN_FROZEN"}
+)
+VALID_JOURNAL_STATES: frozenset[str] = frozenset(
+    {"PENDING_BEFORE_SEND", "CLAIMED", "LOST_RACE", "CONFLICT", "UNKNOWN_FROZEN"}
+)
+TERMINAL_JOURNAL_STATES: frozenset[str] = frozenset({"CLAIMED", "LOST_RACE"})
+
+_CLAIM_SCHEMA_PATH = Path(__file__).resolve().with_name("claim_record_schema.json")
+_CLAIM_SCHEMA_RAW: dict[str, Any] = json.loads(
+    _CLAIM_SCHEMA_PATH.read_text(encoding="utf-8")
+)
+Draft202012Validator.check_schema(_CLAIM_SCHEMA_RAW)
+_CLAIM_SCHEMA_VALIDATOR = Draft202012Validator(
+    _CLAIM_SCHEMA_RAW, format_checker=Draft202012Validator.FORMAT_CHECKER
+)
+
 
 class ClaimError(ValueError):
     """Base error for Stage 4 unique claiming errors."""
@@ -71,11 +122,23 @@ class ClaimAuthorizationError(PermissionError):
 
 
 class ClaimFrozenError(RuntimeError):
-    """Raised when attempting to re-claim a key currently frozen in UNKNOWN state."""
+    """Raised when attempting to claim a key with an unresolved/frozen operation intent."""
 
 
 class ClaimRecordCorruptError(ClaimError):
-    """Raised when a remote claim JSON fails strict structural validation."""
+    """Raised when a remote claim JSON fails strict Draft 2020-12 schema or binding checks."""
+
+
+class ClaimJournalError(RuntimeError):
+    """Base error for durable claim attempt journal failures."""
+
+
+class ClaimJournalCorruptError(ClaimJournalError):
+    """Raised when a persisted journal file is truncated, corrupt, or fails checksum verification."""
+
+
+class DuplicateOperationIdError(ClaimJournalError):
+    """Raised when attempting to reuse or overwrite an existing operation_id in the journal."""
 
 
 class ClaimOutcome(str, Enum):
@@ -112,7 +175,7 @@ class ClaimKey:
 
 @dataclass(frozen=True)
 class ClaimRecord:
-    """Immutable isolated claim record persisted to the isolated test branch."""
+    """Immutable isolated claim record strictly validated against Draft 2020-12 schema."""
 
     schema_version: str
     namespace: str
@@ -155,77 +218,122 @@ class ClaimRecord:
         ).encode("utf-8")
 
     @classmethod
-    def from_json_bytes(cls, raw_bytes: bytes) -> "ClaimRecord":
+    def from_json_bytes(
+        cls,
+        raw_bytes: bytes,
+        *,
+        expected_repo: str | None = None,
+        expected_filename: str | None = None,
+        task_manager: TaskManager | None = None,
+    ) -> "ClaimRecord":
+        """Strictly parse and validate a claim record using Draft 2020-12 + FormatChecker.
+
+        P1-04 guarantees:
+        - Rejects unknown properties, type coercion (e.g., bool as int, int as str),
+          invalid RFC 3339 date-time, invalid SHA/ID patterns, or wrong status/flags.
+        - Enforces `task_kind` <-> `task_id` namespace consistency.
+        - Enforces `claim_key`, `repo`, isolated simulated `task_path`, and `expected_filename`
+          binding consistency.
+        """
         try:
             data = json.loads(raw_bytes.decode("utf-8"))
         except Exception as err:
-            raise ClaimRecordCorruptError(f"Invalid claim JSON: {err}") from err
-        if not isinstance(data, Mapping):
-            raise ClaimRecordCorruptError("Claim JSON must be an object.")
+            raise ClaimRecordCorruptError(f"Invalid claim JSON syntax: {err}") from err
+        if not isinstance(data, dict):
+            raise ClaimRecordCorruptError("Claim JSON must be a JSON object.")
 
-        required_fields = (
-            "schema_version",
-            "namespace",
-            "claim_key",
-            "repo",
-            "task_id",
-            "task_kind",
-            "revision",
-            "task_path",
-            "task_commit_sha",
-            "task_blob_sha",
-            "task_content_sha256",
-            "executor_id",
-            "operation_id",
-            "claimed_at",
-            "claim_status",
-            "formal_execution_authorized",
+        # Strict Draft 2020-12 + FormatChecker validation (rejects unknown fields & bad types)
+        schema_errors = sorted(
+            _CLAIM_SCHEMA_VALIDATOR.iter_errors(data),
+            key=lambda e: (list(e.absolute_path), e.message),
         )
-        missing = [k for k in required_fields if k not in data]
-        if missing:
-            raise ClaimRecordCorruptError(f"Claim record missing field(s): {missing}")
-        if data["schema_version"] != "1.0":
-            raise ClaimRecordCorruptError(
-                f"Unsupported claim schema_version: {data['schema_version']!r}"
+        if schema_errors:
+            formatted = "; ".join(
+                f"{'/'.join(str(p) for p in e.absolute_path) or '<root>'}: {e.message}"
+                for e in schema_errors
             )
-        if data["namespace"] != TaskNamespace.SIMULATED.value:
             raise ClaimRecordCorruptError(
-                f"Claim record namespace must be 'simulated', got {data['namespace']!r}"
+                f"Claim record schema validation failed: {formatted}"
             )
+
+        # Extra strict Python bool-vs-int guard (in Python isinstance(True, int) is True)
         if type(data["revision"]) is not int or data["revision"] < 1:
-            raise ClaimRecordCorruptError("Claim record revision must be a positive int.")
-        if data["formal_execution_authorized"] is not False:
+            raise ClaimRecordCorruptError("Claim record revision must be a strict positive int.")
+        if type(data["formal_execution_authorized"]) is not bool or (
+            data["formal_execution_authorized"] is not False
+        ):
             raise ClaimRecordCorruptError(
-                "Claim record formal_execution_authorized MUST be false in Stage 4."
+                "Claim record formal_execution_authorized must be strict boolean false."
             )
-        if not SHA40_PATTERN.fullmatch(str(data["task_commit_sha"])):
-            raise ClaimRecordCorruptError("Invalid task_commit_sha in claim record.")
-        if not SHA40_PATTERN.fullmatch(str(data["task_blob_sha"])):
-            raise ClaimRecordCorruptError("Invalid task_blob_sha in claim record.")
-        if not OPERATION_ID_PATTERN.fullmatch(str(data["operation_id"])):
-            raise ClaimRecordCorruptError("Invalid operation_id in claim record.")
-        expected_key = ClaimKey(str(data["task_id"]), int(data["revision"])).canonical
-        if data["claim_key"] != expected_key:
+
+        task_id = data["task_id"]
+        task_kind = data["task_kind"]
+        revision = data["revision"]
+
+        # Enforce task_kind <-> task_id namespace alignment
+        if task_kind == "engineering" and not ENGINEERING_TASK_ID_PATTERN.fullmatch(task_id):
             raise ClaimRecordCorruptError(
-                f"claim_key mismatch: expected '{expected_key}', got '{data['claim_key']}'."
+                f"Claim record task_kind='engineering' conflicts with task_id '{task_id}'."
             )
+        if task_kind == "work" and not WORK_ID_PATTERN.fullmatch(task_id):
+            raise ClaimRecordCorruptError(
+                f"Claim record task_kind='work' conflicts with task_id '{task_id}'."
+            )
+
+        # Enforce exact claim_key binding
+        key = ClaimKey(task_id, revision)
+        if data["claim_key"] != key.canonical:
+            raise ClaimRecordCorruptError(
+                f"Claim record claim_key '{data['claim_key']}' does not match expected '{key.canonical}'."
+            )
+
+        # Enforce exact repo binding when provided
+        if expected_repo is not None and data["repo"] != expected_repo:
+            raise ClaimRecordCorruptError(
+                f"Claim record repo '{data['repo']}' does not match expected '{expected_repo}'."
+            )
+
+        # Enforce exact filename binding when provided
+        if expected_filename is not None and expected_filename != key.filename():
+            raise ClaimRecordCorruptError(
+                f"Claim filename '{expected_filename}' does not match record key '{key.filename()}'."
+            )
+
+        # Enforce normalized isolated simulated task_path (never formal or traversal)
+        try:
+            norm_task_path = normalize_repo_path(data["task_path"])
+        except Exception as err:
+            raise ClaimRecordCorruptError(
+                f"Claim record contains illegal task_path '{data['task_path']}': {err}"
+            ) from err
+        if norm_task_path != data["task_path"]:
+            raise ClaimRecordCorruptError(
+                f"Claim record task_path '{data['task_path']}' is not canonically normalized."
+            )
+        if task_manager is not None:
+            try:
+                task_manager.assert_file_namespace(norm_task_path, TaskNamespace.SIMULATED)
+            except Exception as err:
+                raise ClaimRecordCorruptError(
+                    f"Claim record task_path '{norm_task_path}' violates isolated simulated scope: {err}"
+                ) from err
 
         return cls(
-            schema_version=str(data["schema_version"]),
-            namespace=str(data["namespace"]),
-            claim_key=str(data["claim_key"]),
-            repo=str(data["repo"]),
-            task_id=str(data["task_id"]),
-            task_kind=str(data["task_kind"]),
-            revision=int(data["revision"]),
-            task_path=str(data["task_path"]),
-            task_commit_sha=str(data["task_commit_sha"]),
-            task_blob_sha=str(data["task_blob_sha"]),
-            task_content_sha256=str(data["task_content_sha256"]),
-            executor_id=str(data["executor_id"]),
-            operation_id=str(data["operation_id"]),
-            claimed_at=str(data["claimed_at"]),
-            claim_status=str(data["claim_status"]),
+            schema_version=data["schema_version"],
+            namespace=data["namespace"],
+            claim_key=data["claim_key"],
+            repo=data["repo"],
+            task_id=task_id,
+            task_kind=task_kind,
+            revision=revision,
+            task_path=norm_task_path,
+            task_commit_sha=data["task_commit_sha"],
+            task_blob_sha=data["task_blob_sha"],
+            task_content_sha256=data["task_content_sha256"],
+            executor_id=data["executor_id"],
+            operation_id=data["operation_id"],
+            claimed_at=data["claimed_at"],
+            claim_status=data["claim_status"],
             formal_execution_authorized=False,
         )
 
@@ -256,82 +364,319 @@ class PendingClaimAttempt:
     payload_sha256: str
     created_at: str
     state: str  # "PENDING_BEFORE_SEND" | "CLAIMED" | "LOST_RACE" | "CONFLICT" | "UNKNOWN_FROZEN"
+    last_error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "operation_id": self.operation_id,
+            "claim_key": self.claim_key,
+            "task_id": self.task_id,
+            "revision": self.revision,
+            "executor_id": self.executor_id,
+            "claim_branch": self.claim_branch,
+            "claim_path": self.claim_path,
+            "expected_branch_sha": self.expected_branch_sha,
+            "payload_sha256": self.payload_sha256,
+            "created_at": self.created_at,
+            "state": self.state,
+            "last_error": self.last_error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "PendingClaimAttempt":
+        required = (
+            "operation_id",
+            "claim_key",
+            "task_id",
+            "revision",
+            "executor_id",
+            "claim_branch",
+            "claim_path",
+            "expected_branch_sha",
+            "payload_sha256",
+            "created_at",
+            "state",
+        )
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise ClaimJournalCorruptError(
+                f"Persisted journal entry missing required field(s): {missing}"
+            )
+        state = data["state"]
+        if not isinstance(state, str) or state not in VALID_JOURNAL_STATES:
+            raise ClaimJournalCorruptError(f"Invalid journal attempt state: {state!r}")
+        if type(data["revision"]) is not int or data["revision"] < 1:
+            raise ClaimJournalCorruptError("Invalid revision in journal entry.")
+        if not isinstance(data["operation_id"], str) or not OPERATION_ID_PATTERN.fullmatch(
+            data["operation_id"]
+        ):
+            raise ClaimJournalCorruptError("Invalid operation_id in journal entry.")
+        if not isinstance(data["expected_branch_sha"], str) or not SHA40_PATTERN.fullmatch(
+            data["expected_branch_sha"]
+        ):
+            raise ClaimJournalCorruptError("Invalid expected_branch_sha in journal entry.")
+        return cls(
+            operation_id=data["operation_id"],
+            claim_key=str(data["claim_key"]),
+            task_id=str(data["task_id"]),
+            revision=data["revision"],
+            executor_id=str(data["executor_id"]),
+            claim_branch=str(data["claim_branch"]),
+            claim_path=str(data["claim_path"]),
+            expected_branch_sha=data["expected_branch_sha"],
+            payload_sha256=str(data["payload_sha256"]),
+            created_at=str(data["created_at"]),
+            state=state,
+            last_error=str(data.get("last_error", "")),
+        )
+
+
+def _compute_journal_checksum(attempts_map: Mapping[str, Any]) -> str:
+    canonical = json.dumps(attempts_map, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 class ClaimAttemptJournal:
-    """Pre-request operation journal (in-memory, with optional isolated JSON file backing)."""
+    """Atomic, checksummed, lock-protected pre-request operation journal (P0-02).
 
-    def __init__(self, journal_path: Path | str | None = None) -> None:
+    Recovery scope guarantee & explicit boundary:
+    - Single-process & same-host cross-process (sharing the same `journal_path`):
+      Protected by advisory lockfile + atomic temp-file/fsync/`os.replace` + SHA-256
+      envelope. Any unresolved `PENDING_BEFORE_SEND` or `UNKNOWN_FROZEN` intent
+      reloads as frozen across restarts.
+    - Separate journals / cross-machine executors:
+      Local file journals are NOT a global distributed freeze; cross-machine conflict
+      protection relies strictly on GitHub's server-side atomic `expectedHeadOid` and
+      committed remote claim records.
+    """
+
+    def __init__(
+        self,
+        journal_path: Path | str | None = None,
+        *,
+        lock_timeout_seconds: float = 5.0,
+    ) -> None:
         self._journal_path = Path(journal_path) if journal_path is not None else None
+        self._lock_timeout = float(lock_timeout_seconds)
+        self._thread_lock = threading.RLock()
         self._attempts: dict[str, PendingClaimAttempt] = {}
-        if self._journal_path is not None and self._journal_path.is_file():
-            self._load()
+        if self._journal_path is not None and self._journal_path.exists():
+            with self._locked():
+                self._load_unlocked()
 
-    def _load(self) -> None:
+    @property
+    def is_durable(self) -> bool:
+        return self._journal_path is not None
+
+    @property
+    def journal_path(self) -> Path | None:
+        return self._journal_path
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        with self._thread_lock:
+            if self._journal_path is None:
+                yield
+                return
+            self._journal_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_file = Path(f"{self._journal_path}.lock")
+            deadline = time.monotonic() + self._lock_timeout
+            fd: int | None = None
+            while True:
+                try:
+                    fd = os.open(
+                        str(lock_file),
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    )
+                    os.write(fd, f"pid={os.getpid()}\n".encode("ascii"))
+                    os.close(fd)
+                    fd = None
+                    break
+                except FileExistsError:
+                    if time.monotonic() >= deadline:
+                        raise ClaimJournalError(
+                            f"Timed out acquiring journal lock '{lock_file.name}' after {self._lock_timeout}s."
+                        )
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    lock_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _load_unlocked(self) -> None:
         assert self._journal_path is not None
-        raw = json.loads(self._journal_path.read_text(encoding="utf-8"))
-        for op_id, item in raw.items():
-            self._attempts[op_id] = PendingClaimAttempt(**item)
+        if not self._journal_path.exists():
+            self._attempts = {}
+            return
+        try:
+            raw_text = self._journal_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw_text)
+        except Exception as err:
+            raise ClaimJournalCorruptError(
+                f"Corrupt or truncated claim journal '{self._journal_path.name}': {err}"
+            ) from err
 
-    def _flush(self) -> None:
+        if not isinstance(parsed, dict):
+            raise ClaimJournalCorruptError("Claim journal root must be a JSON object.")
+
+        if "schema_version" not in parsed or "attempts" not in parsed or "journal_sha256" not in parsed:
+            raise ClaimJournalCorruptError(
+                "Claim journal missing required envelope fields (schema_version, attempts, journal_sha256)."
+            )
+        if parsed["schema_version"] != "1.0" or not isinstance(parsed["attempts"], dict):
+            raise ClaimJournalCorruptError("Unsupported claim journal envelope format.")
+
+        expected_sum = _compute_journal_checksum(parsed["attempts"])
+        if parsed["journal_sha256"] != expected_sum:
+            raise ClaimJournalCorruptError(
+                "Claim journal SHA-256 integrity checksum mismatch (file truncated or tampered)."
+            )
+
+        loaded: dict[str, PendingClaimAttempt] = {}
+        for op_id, item in parsed["attempts"].items():
+            if not isinstance(item, Mapping):
+                raise ClaimJournalCorruptError(f"Malformed journal entry for '{op_id}'.")
+            entry = PendingClaimAttempt.from_dict(item)
+            if entry.operation_id != op_id:
+                raise ClaimJournalCorruptError(
+                    f"Journal key '{op_id}' does not match entry operation_id '{entry.operation_id}'."
+                )
+            loaded[op_id] = entry
+        self._attempts = loaded
+
+    def _atomic_flush_unlocked(self) -> None:
         if self._journal_path is None:
             return
         self._journal_path.parent.mkdir(parents=True, exist_ok=True)
-        serializable = {
-            op_id: {
-                "operation_id": a.operation_id,
-                "claim_key": a.claim_key,
-                "task_id": a.task_id,
-                "revision": a.revision,
-                "executor_id": a.executor_id,
-                "claim_branch": a.claim_branch,
-                "claim_path": a.claim_path,
-                "expected_branch_sha": a.expected_branch_sha,
-                "payload_sha256": a.payload_sha256,
-                "created_at": a.created_at,
-                "state": a.state,
-            }
-            for op_id, a in self._attempts.items()
+        attempts_map = {
+            op_id: a.to_dict() for op_id, a in sorted(self._attempts.items())
         }
-        self._journal_path.write_text(
-            json.dumps(serializable, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        envelope = {
+            "schema_version": "1.0",
+            "journal_sha256": _compute_journal_checksum(attempts_map),
+            "attempts": attempts_map,
+        }
+        serialized = (
+            json.dumps(envelope, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
 
-    def record(self, attempt: PendingClaimAttempt) -> None:
-        self._attempts[attempt.operation_id] = attempt
-        self._flush()
-
-    def update_state(self, operation_id: str, new_state: str) -> PendingClaimAttempt:
-        cur = self._attempts[operation_id]
-        updated = PendingClaimAttempt(
-            operation_id=cur.operation_id,
-            claim_key=cur.claim_key,
-            task_id=cur.task_id,
-            revision=cur.revision,
-            executor_id=cur.executor_id,
-            claim_branch=cur.claim_branch,
-            claim_path=cur.claim_path,
-            expected_branch_sha=cur.expected_branch_sha,
-            payload_sha256=cur.payload_sha256,
-            created_at=cur.created_at,
-            state=new_state,
+        tmp_path = self._journal_path.with_name(
+            f"{self._journal_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
         )
-        self._attempts[operation_id] = updated
-        self._flush()
-        return updated
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(serialized)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self._journal_path)
+        except Exception as err:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise ClaimJournalError(
+                f"Atomic journal persistence failed; aborting before remote write: {err}"
+            ) from err
+
+    def record_new(self, attempt: PendingClaimAttempt) -> None:
+        """Persist a brand-new pre-request intent; strictly forbids overwriting existing operation_id."""
+        with self._locked():
+            if self._journal_path is not None and self._journal_path.exists():
+                self._load_unlocked()
+            if attempt.operation_id in self._attempts:
+                raise DuplicateOperationIdError(
+                    f"Duplicate operation_id '{attempt.operation_id}' cannot overwrite existing journal history."
+                )
+            self._attempts[attempt.operation_id] = attempt
+            try:
+                self._atomic_flush_unlocked()
+            except Exception:
+                # Roll back in-memory addition if durable write failed!
+                self._attempts.pop(attempt.operation_id, None)
+                raise
+
+    def update_state(
+        self, operation_id: str, new_state: str, *, last_error: str = ""
+    ) -> PendingClaimAttempt:
+        """Transition an existing intent's state atomically without erasing operation history."""
+        if new_state not in VALID_JOURNAL_STATES:
+            raise ClaimJournalError(f"Invalid journal state '{new_state}'.")
+        with self._locked():
+            if self._journal_path is not None and self._journal_path.exists():
+                self._load_unlocked()
+            if operation_id not in self._attempts:
+                raise ClaimJournalError(
+                    f"Cannot update unknown operation_id '{operation_id}'."
+                )
+            cur = self._attempts[operation_id]
+            if cur.state in TERMINAL_JOURNAL_STATES and cur.state != new_state:
+                raise ClaimJournalError(
+                    f"Cannot mutate terminal journal state '{cur.state}' for '{operation_id}' to '{new_state}'."
+                )
+            updated = PendingClaimAttempt(
+                operation_id=cur.operation_id,
+                claim_key=cur.claim_key,
+                task_id=cur.task_id,
+                revision=cur.revision,
+                executor_id=cur.executor_id,
+                claim_branch=cur.claim_branch,
+                claim_path=cur.claim_path,
+                expected_branch_sha=cur.expected_branch_sha,
+                payload_sha256=cur.payload_sha256,
+                created_at=cur.created_at,
+                state=new_state,
+                last_error=last_error,
+            )
+            prev = cur
+            self._attempts[operation_id] = updated
+            try:
+                self._atomic_flush_unlocked()
+            except Exception:
+                self._attempts[operation_id] = prev
+                raise
+            return updated
 
     def get(self, operation_id: str) -> PendingClaimAttempt | None:
-        return self._attempts.get(operation_id)
+        with self._locked():
+            if self._journal_path is not None and self._journal_path.exists():
+                self._load_unlocked()
+            return self._attempts.get(operation_id)
 
     def has_frozen_attempt(self, claim_key: str) -> PendingClaimAttempt | None:
-        for attempt in self._attempts.values():
-            if attempt.claim_key == claim_key and attempt.state == "UNKNOWN_FROZEN":
-                return attempt
-        return None
+        """Return any unresolved attempt (`PENDING_BEFORE_SEND` or `UNKNOWN_FROZEN`) blocking this key."""
+        with self._locked():
+            if self._journal_path is not None and self._journal_path.exists():
+                self._load_unlocked()
+            for attempt in self._attempts.values():
+                if (
+                    attempt.claim_key == claim_key
+                    and attempt.state in UNRESOLVED_FREEZING_STATES
+                ):
+                    return attempt
+            return None
+
+    def list_unresolved_attempts(self) -> tuple[PendingClaimAttempt, ...]:
+        """List all unresolved (`PENDING_BEFORE_SEND` / `UNKNOWN_FROZEN`) intents requiring reconciliation."""
+        with self._locked():
+            if self._journal_path is not None and self._journal_path.exists():
+                self._load_unlocked()
+            return tuple(
+                a for a in self._attempts.values() if a.state in UNRESOLVED_FREEZING_STATES
+            )
 
     def all_attempts(self) -> tuple[PendingClaimAttempt, ...]:
-        return tuple(self._attempts.values())
+        with self._locked():
+            if self._journal_path is not None and self._journal_path.exists():
+                self._load_unlocked()
+            return tuple(self._attempts.values())
 
 
 @dataclass(frozen=True)
@@ -366,8 +711,11 @@ class IsolatedClaimManager:
         claim_branch: str,
         claim_directory: str,
         executor_id: str,
+        task_manager: TaskManager | None = None,
+        task_directory: str | None = None,
         safety_config: RuntimeSafetyConfig | None = None,
         journal: ClaimAttemptJournal | None = None,
+        require_durable_journal: bool | None = None,
     ) -> None:
         if not isinstance(executor_id, str) or not EXECUTOR_ID_PATTERN.fullmatch(
             executor_id
@@ -376,17 +724,51 @@ class IsolatedClaimManager:
                 f"Invalid executor_id '{executor_id}'; must match {EXECUTOR_ID_PATTERN.pattern}."
             )
         norm_dir = normalize_repo_path(claim_directory.rstrip("/"))
-        # Validate target branch and directory against adapter hard write scope immediately
         adapter.policy.assert_write_target(
             claim_branch, f"{norm_dir}/__scope_probe__{CLAIM_FILENAME_SUFFIX}"
         )
 
+        resolved_safety = safety_config or RuntimeSafetyConfig()
+        resolved_tm = task_manager or TaskManager(adapter, safety_config=resolved_safety)
+        expected_repo = f"{adapter.policy.owner}/{adapter.policy.repo}"
+        if resolved_tm.repo_full_name != expected_repo:
+            raise TaskVersionConflictError(
+                f"TaskManager repo '{resolved_tm.repo_full_name}' mismatches adapter repo '{expected_repo}'."
+            )
+
+        # P0-02: Real GitHub transports MUST use a durable file-backed ClaimAttemptJournal
+        is_real_transport = isinstance(
+            getattr(adapter, "_transport", None),
+            (GhCliApiTransport, UrllibHttpTransport),
+        )
+        must_be_durable = (
+            is_real_transport
+            if require_durable_journal is None
+            else bool(require_durable_journal)
+        )
+        resolved_journal = journal if journal is not None else ClaimAttemptJournal()
+        if must_be_durable and not resolved_journal.is_durable:
+            raise ClaimJournalError(
+                "Real GitHub claiming requires a durable file-backed ClaimAttemptJournal(journal_path=...); "
+                "in-memory journals are forbidden for live remote writes."
+            )
+
         self._adapter = adapter
+        self._task_manager = resolved_tm
         self._claim_branch = claim_branch
         self._claim_directory = norm_dir
+        self._task_directory = (
+            normalize_repo_path(task_directory.rstrip("/"))
+            if task_directory is not None
+            else None
+        )
         self._executor_id = executor_id
-        self._safety = safety_config or RuntimeSafetyConfig()
-        self._journal = journal if journal is not None else ClaimAttemptJournal()
+        self._safety = resolved_safety
+        self._journal = resolved_journal
+
+    @property
+    def repo_full_name(self) -> str:
+        return f"{self._adapter.policy.owner}/{self._adapter.policy.repo}"
 
     @property
     def claim_branch(self) -> str:
@@ -407,35 +789,67 @@ class IsolatedClaimManager:
     def claim_path_for(self, key: ClaimKey) -> str:
         return f"{self._claim_directory}/{key.filename()}"
 
-    def _validate_candidate_claimable(self, candidate: BoundTaskCandidate) -> ClaimKey:
+    def _reverify_candidate_authoritatively(
+        self, candidate: BoundTaskCandidate
+    ) -> tuple[BoundTaskCandidate, ClaimKey]:
+        """P0-01: Mandatory entry re-verification from fixed remote commit (zero bypass)."""
+        if not isinstance(candidate, BoundTaskCandidate):
+            raise ClaimAuthorizationError(
+                f"Expected BoundTaskCandidate, got {type(candidate).__name__}."
+            )
         if candidate.namespace is not TaskNamespace.SIMULATED:
             raise ClaimAuthorizationError(
                 "Formal tasks are strictly read-only in Stage 4; formal claiming is forbidden."
             )
-        if candidate.formal_authorized:
+        if candidate.formal_authorized is not False:
             raise ClaimAuthorizationError(
-                "Invalid candidate: formal_authorized cannot be True in Stage 4."
+                "Invalid candidate: formal_authorized MUST be False in Stage 4."
             )
-        if candidate.task_type not in (
+        if candidate.binding.repo != self.repo_full_name:
+            raise TaskVersionConflictError(
+                f"Candidate repo '{candidate.binding.repo}' mismatches adapter repo '{self.repo_full_name}'."
+            )
+        if candidate.task_id is None or candidate.revision is None:
+            raise ClaimAuthorizationError("Candidate missing task_id or revision.")
+
+        # Unconditionally re-load & re-validate from fixed remote commit under SIMULATED namespace
+        reverified = self._task_manager.load_and_bind_task(
+            candidate.binding.task_path,
+            commit_sha=candidate.binding.task_commit_sha,
+            namespace=TaskNamespace.SIMULATED,
+            expected_repo=self.repo_full_name,
+            expected_blob_sha=candidate.binding.blob_sha,
+            expected_content_sha256=candidate.binding.content_sha256,
+            expected_task_id=candidate.task_id,
+            expected_revision=candidate.revision,
+            strict_schema=True,
+        )
+
+        # Every authorization & eligibility check operates STRICTLY on `reverified`!
+        if reverified.namespace is not TaskNamespace.SIMULATED:
+            raise ClaimAuthorizationError(
+                "Re-verified candidate is not in SIMULATED namespace."
+            )
+        if reverified.formal_authorized is not False:
+            raise ClaimAuthorizationError(
+                "Re-verified candidate cannot carry formal_authorized=True in Stage 4."
+            )
+        if reverified.task_type not in (
             CandidateTaskType.ENGINEERING_JSON,
             CandidateTaskType.WORK_JSON,
         ):
             raise ClaimAuthorizationError(
-                f"Candidate type '{candidate.task_type.value}' is not eligible for isolated claiming."
+                f"Re-verified candidate type '{reverified.task_type.value}' is not claimable."
             )
-        if not candidate.schema_valid or not candidate.isolated_claim_eligible:
+        if not reverified.schema_valid or not reverified.isolated_claim_eligible:
             raise ClaimAuthorizationError(
-                f"Candidate '{candidate.binding.task_path}' failed schema or eligibility checks: "
-                f"{'; '.join(candidate.denial_reasons or candidate.schema_errors)}"
+                f"Re-verified candidate '{reverified.binding.task_path}' is NOT eligible for claiming: "
+                f"{'; '.join(reverified.denial_reasons or reverified.schema_errors)}"
             )
-        expected_repo = f"{self._adapter.policy.owner}/{self._adapter.policy.repo}"
-        if candidate.binding.repo != expected_repo:
-            raise TaskVersionConflictError(
-                f"Candidate repo '{candidate.binding.repo}' does not match adapter repo '{expected_repo}'."
-            )
-        if candidate.task_id is None or candidate.revision is None:
-            raise ClaimError("Claimable candidate missing task_id or revision.")
-        return ClaimKey(candidate.task_id, candidate.revision)
+        if reverified.task_id is None or reverified.revision is None:
+            raise ClaimAuthorizationError("Re-verified candidate missing task_id or revision.")
+
+        return reverified, ClaimKey(reverified.task_id, reverified.revision)
 
     def get_existing_claim(
         self,
@@ -444,7 +858,7 @@ class IsolatedClaimManager:
         *,
         ref: str | None = None,
     ) -> RecoveredClaim | None:
-        """Read a single persisted claim record from the isolated claim branch (restart-safe)."""
+        """Read and strictly validate a single persisted claim record (fail-closed on corruption)."""
         key = ClaimKey(task_id, revision)
         path = self.claim_path_for(key)
         resolved_ref = (
@@ -456,7 +870,12 @@ class IsolatedClaimManager:
             file_obj = self._adapter.get_file(path, ref=resolved_ref)
         except GitHubNotFoundError:
             return None
-        record = ClaimRecord.from_json_bytes(file_obj.content_bytes)
+        record = ClaimRecord.from_json_bytes(
+            file_obj.content_bytes,
+            expected_repo=self.repo_full_name,
+            expected_filename=key.filename(),
+            task_manager=self._task_manager,
+        )
         if record.task_id != task_id or record.revision != revision:
             raise ClaimRecordCorruptError(
                 f"Claim file '{path}' contains mismatched key ({record.task_id}, rev {record.revision})."
@@ -472,10 +891,15 @@ class IsolatedClaimManager:
     def recover_all_claims(
         self, *, ref: str | None = None
     ) -> tuple[RecoveredClaim, ...]:
-        """Recover all existing claim records in `claim_directory` using fixed-commit Git Trees API.
+        """P1-04: Recover and strictly validate ALL claim records in `claim_directory`.
 
-        Safe to call on a freshly instantiated manager after process restart.
-        Returns empty tuple if `claim_directory` has not been created on the isolated branch yet.
+        Fail-closed guarantees:
+        - Uses fixed-commit Git Trees API (`list_directory_complete`).
+        - Validates EVERY `.claim.json` file against Draft 2020-12 schema + FormatChecker,
+          `repo` ownership, isolated simulated `task_path`, exact filename consistency,
+          and uniqueness of `claim_key`.
+        - NEVER ignores or skips a corrupt, forged, or unverifiable record; raises
+          `ClaimRecordCorruptError` immediately to stop claiming.
         """
         resolved_commit = (
             ref
@@ -490,17 +914,28 @@ class IsolatedClaimManager:
             return ()
 
         recovered: list[RecoveredClaim] = []
+        seen_keys: set[str] = set()
         for entry in tree_listing.entries:
-            if entry.entry_type != "file" or not entry.name.endswith(
-                CLAIM_FILENAME_SUFFIX
-            ):
+            if entry.entry_type != "file":
+                continue
+            if not entry.name.endswith(CLAIM_FILENAME_SUFFIX):
                 continue
             file_obj = self._adapter.get_file(entry.path, ref=resolved_commit)
             if file_obj.blob_sha != entry.blob_sha:
-                raise TaskVersionConflictError(
+                raise ClaimRecordCorruptError(
                     f"Blob SHA drift on claim file '{entry.path}'@{resolved_commit[:8]}."
                 )
-            record = ClaimRecord.from_json_bytes(file_obj.content_bytes)
+            record = ClaimRecord.from_json_bytes(
+                file_obj.content_bytes,
+                expected_repo=self.repo_full_name,
+                expected_filename=entry.name,
+                task_manager=self._task_manager,
+            )
+            if record.claim_key in seen_keys:
+                raise ClaimRecordCorruptError(
+                    f"Duplicate claim_key '{record.claim_key}' encountered during batch recovery."
+                )
+            seen_keys.add(record.claim_key)
             recovered.append(
                 RecoveredClaim(
                     path=entry.path,
@@ -519,30 +954,37 @@ class IsolatedClaimManager:
         operation_id: str | None = None,
         observed_branch_sha: str | None = None,
         known_latest_revision: int | None = None,
-        verify_task_snapshot: bool = True,
-        task_manager: TaskManager | None = None,
     ) -> ClaimAttemptResult:
         """Atomically claim a unique `(task_id, revision)` on the isolated test branch.
 
-        Guarantees:
-        - Strictly rejects formal tasks, invalid schemas, frozen keys, stale revisions,
-          and task version drift.
-        - Persists `operation_id` into `ClaimAttemptJournal` BEFORE sending GraphQL CAS.
-        - Never overwrites an existing claim (`expected_file_sha=None`).
-        - Re-reads remote state on `GitHubConflictError`; freezes on timeout/network errors.
-        - Never triggers execution (`execution_triggered=False`).
+        R1 Mandatory Security Pipeline:
+        1. Unconditionally re-loads & re-validates candidate from fixed remote commit (P0-01).
+        2. Checks local durable journal for ANY unresolved intent (`PENDING_BEFORE_SEND` or
+           `UNKNOWN_FROZEN`) on this key and raises `ClaimFrozenError` (P0-02).
+        3. Resolves `expected_branch_sha` and performs authoritative task-directory latest
+           revision check bound to that exact CAS commit (P1-03).
+        4. Recovers & strictly validates ALL existing claim records at `expected_branch_sha`
+           (P1-04: any corrupt/forged claim stops the flow).
+        5. Persists `PENDING_BEFORE_SEND` atomically in journal BEFORE sending GraphQL CAS
+           (forbidding duplicate `operation_id` reuse) (P0-02).
+        6. Executes create-only GraphQL `createCommitOnBranch(expectedHeadOid=...)`; freezes
+           on ANY uncertain exception (timeout, network, 5xx, readback mismatch, post-conflict
+           query failure) with `auto_retry_allowed=False` and `execution_triggered=False`.
         """
-        key = self._validate_candidate_claimable(candidate)
+        # 1. P0-01 Mandatory authoritative entry re-verification (never trust caller object)
+        reverified, key = self._reverify_candidate_authoritatively(candidate)
         claim_path = self.claim_path_for(key)
 
+        # 2. P0-02 Unresolved intent freeze check (blocks PENDING_BEFORE_SEND AND UNKNOWN_FROZEN)
         frozen_attempt = self._journal.has_frozen_attempt(key.canonical)
         if frozen_attempt is not None:
             raise ClaimFrozenError(
-                f"Claim key '{key.canonical}' is frozen in UNKNOWN state "
-                f"(operation_id='{frozen_attempt.operation_id}'); reconcile before any new action."
+                f"Claim key '{key.canonical}' is frozen by unresolved intent "
+                f"(operation_id='{frozen_attempt.operation_id}', state='{frozen_attempt.state}'); "
+                "reconcile before any new claim attempt."
             )
 
-        if known_latest_revision is not None and candidate.revision < known_latest_revision:
+        if known_latest_revision is not None and reverified.revision < known_latest_revision:
             return ClaimAttemptResult(
                 outcome=ClaimOutcome.STALE_REVISION_REJECTED,
                 claim_key=key.canonical,
@@ -551,7 +993,7 @@ class IsolatedClaimManager:
                 claim_branch=self._claim_branch,
                 claim_path=claim_path,
                 detail=(
-                    f"Refusing obsolete revision {candidate.revision}; "
+                    f"Refusing obsolete revision {reverified.revision}; "
                     f"known latest revision is {known_latest_revision}."
                 ),
                 auto_retry_allowed=False,
@@ -559,34 +1001,7 @@ class IsolatedClaimManager:
                 formal_execution_authorized=False,
             )
 
-        # Re-verify bound task snapshot (blob SHA + content SHA-256 at fixed task commit)
-        if verify_task_snapshot:
-            if task_manager is not None:
-                task_manager.load_and_bind_task(
-                    candidate.binding.task_path,
-                    commit_sha=candidate.binding.task_commit_sha,
-                    namespace=candidate.namespace,
-                    expected_repo=candidate.binding.repo,
-                    expected_blob_sha=candidate.binding.blob_sha,
-                    expected_content_sha256=candidate.binding.content_sha256,
-                    expected_task_id=candidate.task_id,
-                    expected_revision=candidate.revision,
-                    strict_schema=True,
-                )
-            else:
-                snap = self._adapter.get_file(
-                    candidate.binding.task_path, ref=candidate.binding.task_commit_sha
-                )
-                if (
-                    snap.blob_sha != candidate.binding.blob_sha
-                    or snap.content_sha256 != candidate.binding.content_sha256
-                ):
-                    raise TaskVersionConflictError(
-                        f"Task snapshot mismatch for '{candidate.binding.task_path}'@"
-                        f"{candidate.binding.task_commit_sha[:8]}."
-                    )
-
-        # Resolve expected_branch_sha (caller snapshot or live branch HEAD)
+        # 3. Resolve exact CAS precondition (`expected_branch_sha`)
         if observed_branch_sha is not None:
             if not SHA40_PATTERN.fullmatch(observed_branch_sha):
                 raise TaskVersionConflictError(
@@ -596,8 +1011,21 @@ class IsolatedClaimManager:
         else:
             expected_branch_sha = self._adapter.get_ref(self._claim_branch).commit_sha
 
-        # Inspect existing claims at `expected_branch_sha` (duplicate & higher-revision checks)
+        # 3b. P1-03 Authoritative task directory version check bound to `expected_branch_sha`
+        derived_task_dir = (
+            self._task_directory
+            if self._task_directory is not None
+            else reverified.binding.task_path.rsplit("/", 1)[0]
+        )
+        auth_ver = self._task_manager.verify_authoritative_task_version(
+            task_directory=derived_task_dir,
+            authority_commit_sha=expected_branch_sha,
+            candidate=reverified,
+        )
+
+        # 4. P1-04 Strict existing claim recovery & duplicate/higher-revision check (fail-closed)
         existing_claims = self.recover_all_claims(ref=expected_branch_sha)
+        higher_existing_claim: ClaimRecord | None = None
         for rec in existing_claims:
             if rec.record.task_id != key.task_id:
                 continue
@@ -618,24 +1046,52 @@ class IsolatedClaimManager:
                     formal_execution_authorized=False,
                 )
             if rec.record.revision > key.revision:
-                return ClaimAttemptResult(
-                    outcome=ClaimOutcome.STALE_REVISION_REJECTED,
-                    claim_key=key.canonical,
-                    executor_id=self._executor_id,
-                    operation_id=None,
-                    claim_branch=self._claim_branch,
-                    claim_path=claim_path,
-                    existing_claim=rec.record,
-                    detail=(
-                        f"Refusing obsolete revision {key.revision}; higher revision "
-                        f"{rec.record.revision} is already claimed by '{rec.record.executor_id}'."
-                    ),
-                    auto_retry_allowed=False,
-                    execution_triggered=False,
-                    formal_execution_authorized=False,
-                )
+                if (
+                    higher_existing_claim is None
+                    or rec.record.revision > higher_existing_claim.revision
+                ):
+                    higher_existing_claim = rec.record
 
-        # Generate and persist operation_id BEFORE sending any network mutation
+        if higher_existing_claim is not None:
+            return ClaimAttemptResult(
+                outcome=ClaimOutcome.STALE_REVISION_REJECTED,
+                claim_key=key.canonical,
+                executor_id=self._executor_id,
+                operation_id=None,
+                claim_branch=self._claim_branch,
+                claim_path=claim_path,
+                existing_claim=higher_existing_claim,
+                detail=(
+                    f"Refusing obsolete revision {key.revision}; higher revision "
+                    f"{higher_existing_claim.revision} is already claimed by "
+                    f"'{higher_existing_claim.executor_id}'."
+                ),
+                auto_retry_allowed=False,
+                execution_triggered=False,
+                formal_execution_authorized=False,
+            )
+
+        if not auth_ver.is_latest:
+            return ClaimAttemptResult(
+                outcome=ClaimOutcome.STALE_REVISION_REJECTED,
+                claim_key=key.canonical,
+                executor_id=self._executor_id,
+                operation_id=None,
+                claim_branch=self._claim_branch,
+                claim_path=claim_path,
+                existing_claim=None,
+                detail=(
+                    f"Refusing obsolete revision {key.revision}; authoritative task directory "
+                    f"'{auth_ver.task_directory}'@{expected_branch_sha[:8]} already has higher "
+                    f"published (unclaimed) revision {auth_ver.latest_published_revision} "
+                    f"({', '.join(auth_ver.higher_revision_paths)})."
+                ),
+                auto_retry_allowed=False,
+                execution_triggered=False,
+                formal_execution_authorized=False,
+            )
+
+        # 5. P0-02 Generate & atomically persist operation_id BEFORE sending any network mutation
         op_id = operation_id or generate_operation_id()
         if not OPERATION_ID_PATTERN.fullmatch(op_id):
             raise ClaimError(f"Invalid operation_id format: '{op_id}'.")
@@ -645,14 +1101,14 @@ class IsolatedClaimManager:
             schema_version="1.0",
             namespace=TaskNamespace.SIMULATED.value,
             claim_key=key.canonical,
-            repo=candidate.binding.repo,
+            repo=reverified.binding.repo,
             task_id=key.task_id,
-            task_kind=candidate.task_kind,
+            task_kind=reverified.task_kind,
             revision=key.revision,
-            task_path=candidate.binding.task_path,
-            task_commit_sha=candidate.binding.task_commit_sha,
-            task_blob_sha=candidate.binding.blob_sha,
-            task_content_sha256=candidate.binding.content_sha256,
+            task_path=reverified.binding.task_path,
+            task_commit_sha=reverified.binding.task_commit_sha,
+            task_blob_sha=reverified.binding.blob_sha,
+            task_content_sha256=reverified.binding.content_sha256,
             executor_id=self._executor_id,
             operation_id=op_id,
             claimed_at=now_iso,
@@ -660,6 +1116,13 @@ class IsolatedClaimManager:
             formal_execution_authorized=False,
         )
         payload_bytes = claim_record.to_json_bytes()
+        # Self-check serialized bytes against strict Draft 2020-12 schema before writing
+        ClaimRecord.from_json_bytes(
+            payload_bytes,
+            expected_repo=self.repo_full_name,
+            expected_filename=key.filename(),
+            task_manager=self._task_manager,
+        )
         payload_sha256 = compute_sha256(payload_bytes)
 
         pending = PendingClaimAttempt(
@@ -675,12 +1138,16 @@ class IsolatedClaimManager:
             created_at=now_iso,
             state="PENDING_BEFORE_SEND",
         )
-        self._journal.record(pending)
+        # Durable atomic record BEFORE send; raises DuplicateOperationIdError or ClaimJournalError on failure
+        self._journal.record_new(pending)
 
-        def _persist_before_send(_intent: PendingWriteIntent) -> None:
-            # Already durably recorded before calling adapter; keep hook explicit
-            self._journal.record(pending)
+        def _verify_persisted_before_send(_intent: PendingWriteIntent) -> None:
+            if self._journal.get(op_id) is None:
+                raise ClaimJournalError(
+                    f"Pre-send invariant violated: operation_id '{op_id}' missing from journal."
+                )
 
+        # 6. Execute atomic create-only GraphQL CAS write; freeze ALL uncertain outcomes
         try:
             write_res = self._adapter.controlled_write_file(
                 branch=self._claim_branch,
@@ -688,9 +1155,9 @@ class IsolatedClaimManager:
                 content_bytes=payload_bytes,
                 commit_message=f"claim(isolated): {key.canonical} by {self._executor_id}",
                 expected_branch_sha=expected_branch_sha,
-                expected_file_sha=None,  # Create-only: NEVER overwrite existing claim
+                expected_file_sha=None,
                 operation_id=op_id,
-                on_before_send=_persist_before_send,
+                on_before_send=_verify_persisted_before_send,
             )
             self._journal.update_state(op_id, "CLAIMED")
             return ClaimAttemptResult(
@@ -710,20 +1177,65 @@ class IsolatedClaimManager:
                 formal_execution_authorized=False,
             )
         except GitHubConflictError as err:
-            # Concurrent race or branch moved -> re-read remote state, NEVER overwrite
-            latest_head = self._adapter.get_ref(self._claim_branch).commit_sha
-            reread = self.get_existing_claim(
-                key.task_id, key.revision, ref=latest_head
-            )
+            # Concurrent race or branch moved -> re-read remote state; freeze if re-read fails!
+            try:
+                latest_head = self._adapter.get_ref(self._claim_branch).commit_sha
+                reread = self.get_existing_claim(
+                    key.task_id, key.revision, ref=latest_head
+                )
+            except ClaimRecordCorruptError as corrupt_err:
+                self._journal.update_state(
+                    op_id, "UNKNOWN_FROZEN", last_error=str(corrupt_err)
+                )
+                raise
+            except Exception as query_err:
+                self._journal.update_state(
+                    op_id, "UNKNOWN_FROZEN", last_error=str(query_err)
+                )
+                return ClaimAttemptResult(
+                    outcome=ClaimOutcome.UNKNOWN_FROZEN,
+                    claim_key=key.canonical,
+                    executor_id=self._executor_id,
+                    operation_id=op_id,
+                    claim_branch=self._claim_branch,
+                    claim_path=claim_path,
+                    detail=(
+                        f"Post-conflict remote query failed ({query_err}); claim frozen in "
+                        f"UNKNOWN_FROZEN state (operation_id='{op_id}')."
+                    ),
+                    frozen=True,
+                    auto_retry_allowed=False,
+                    execution_triggered=False,
+                    formal_execution_authorized=False,
+                )
+
             if reread is not None:
                 if reread.record.operation_id == op_id:
-                    rec = self._adapter.reconcile_unknown_write(
-                        branch=self._claim_branch,
-                        path=claim_path,
-                        expected_branch_sha=expected_branch_sha,
-                        expected_content_sha256=payload_sha256,
-                        operation_id=op_id,
-                    )
+                    try:
+                        rec = self._adapter.reconcile_unknown_write(
+                            branch=self._claim_branch,
+                            path=claim_path,
+                            expected_branch_sha=expected_branch_sha,
+                            expected_content_sha256=payload_sha256,
+                            operation_id=op_id,
+                        )
+                    except Exception as rec_err:
+                        self._journal.update_state(
+                            op_id, "UNKNOWN_FROZEN", last_error=str(rec_err)
+                        )
+                        return ClaimAttemptResult(
+                            outcome=ClaimOutcome.UNKNOWN_FROZEN,
+                            claim_key=key.canonical,
+                            executor_id=self._executor_id,
+                            operation_id=op_id,
+                            claim_branch=self._claim_branch,
+                            claim_path=claim_path,
+                            detail=f"Post-conflict reconciliation query failed ({rec_err}); frozen.",
+                            frozen=True,
+                            auto_retry_allowed=False,
+                            execution_triggered=False,
+                            formal_execution_authorized=False,
+                        )
                     if rec.outcome == "APPLIED_VERIFIED_BY_OP_ID":
                         self._journal.update_state(op_id, "CLAIMED")
                         return ClaimAttemptResult(
@@ -784,9 +1296,15 @@ class IsolatedClaimManager:
                 execution_triggered=False,
                 formal_execution_authorized=False,
             )
-        except (GitHubTimeoutError, GitHubNetworkError) as err:
-            # Unknown remote outcome -> FREEZE immediately, NEVER blindly retry
-            self._journal.update_state(op_id, "UNKNOWN_FROZEN")
+        except (
+            GitHubTimeoutError,
+            GitHubNetworkError,
+            GitHubServerError,
+            GitHubReadbackMismatchError,
+            GitHubAdapterError,
+        ) as err:
+            # P0-02: ALL uncertain write/5xx/readback outcomes FREEZE immediately!
+            self._journal.update_state(op_id, "UNKNOWN_FROZEN", last_error=str(err))
             return ClaimAttemptResult(
                 outcome=ClaimOutcome.UNKNOWN_FROZEN,
                 claim_key=key.canonical,
@@ -795,8 +1313,9 @@ class IsolatedClaimManager:
                 claim_branch=self._claim_branch,
                 claim_path=claim_path,
                 detail=(
-                    f"Network/timeout error ({err}); claim frozen in UNKNOWN state with "
-                    f"persisted operation_id='{op_id}'. Manual/explicit reconciliation required."
+                    f"Uncertain write outcome ({type(err).__name__}: {err}); claim frozen in "
+                    f"UNKNOWN_FROZEN state with persisted operation_id='{op_id}'. "
+                    "Explicit reconciliation required; auto_retry_allowed=False."
                 ),
                 frozen=True,
                 auto_retry_allowed=False,
@@ -805,7 +1324,7 @@ class IsolatedClaimManager:
             )
 
     def reconcile_frozen_claim(self, operation_id: str) -> ClaimAttemptResult:
-        """Observe remote state for a previously frozen claim attempt without blind retries."""
+        """Observe remote state for any unresolved (`PENDING_BEFORE_SEND` / `UNKNOWN_FROZEN`) intent."""
         attempt = self._journal.get(operation_id)
         if attempt is None:
             raise ClaimError(
@@ -824,6 +1343,10 @@ class IsolatedClaimManager:
             loaded = self.get_existing_claim(
                 attempt.task_id, attempt.revision, ref=rec.remote_branch_sha
             )
+            if loaded is None or loaded.record.operation_id != attempt.operation_id:
+                raise ClaimRecordCorruptError(
+                    f"Reconciled commit matched op_id '{attempt.operation_id}' but claim record is missing or mismatched."
+                )
             self._journal.update_state(operation_id, "CLAIMED")
             return ClaimAttemptResult(
                 outcome=ClaimOutcome.CLAIMED_VERIFIED_BY_OP_ID,
@@ -832,8 +1355,8 @@ class IsolatedClaimManager:
                 operation_id=attempt.operation_id,
                 claim_branch=attempt.claim_branch,
                 claim_path=attempt.claim_path,
-                claim_record=loaded.record if loaded else None,
-                existing_claim=loaded.record if loaded else None,
+                claim_record=loaded.record,
+                existing_claim=loaded.record,
                 claim_commit_sha=rec.matched_commit_sha,
                 claim_blob_sha=rec.remote_blob_sha,
                 reconciliation=rec,
@@ -844,7 +1367,6 @@ class IsolatedClaimManager:
                 formal_execution_authorized=False,
             )
 
-        # If remote claim exists and clearly belongs to another executor, report lost race
         loaded = self.get_existing_claim(
             attempt.task_id, attempt.revision, ref=rec.remote_branch_sha
         )
@@ -875,7 +1397,13 @@ class IsolatedClaimManager:
                 formal_execution_authorized=False,
             )
 
-        # Attribution cannot be proven -> remain UNKNOWN_FROZEN
+        # Attribution cannot be proven -> explicitly transition/keep UNKNOWN_FROZEN
+        if attempt.state == "PENDING_BEFORE_SEND":
+            self._journal.update_state(
+                operation_id,
+                "UNKNOWN_FROZEN",
+                last_error=f"Reconciliation inconclusive ({rec.outcome})",
+            )
         return ClaimAttemptResult(
             outcome=ClaimOutcome.UNKNOWN_FROZEN,
             claim_key=attempt.claim_key,
