@@ -1,3 +1,5 @@
-DY-DEV-001-03 live controlled write verification probe.
-Branch: test/dy-auto-001-03-probe (isolated non-production sandbox).
-Status: harmless text verification only.
+DY-DEV-001-03-R1 isolated GraphQL atomic write probe
+mechanism=GraphQL createCommitOnBranch expectedHeadOid
+previous_branch_sha=ebdd1b6ac53c709b186967ee9d909e533b5084be
+operation_id=op-dy-dev-001-03-r1-live-probe-001
+production_publish=DISABLED
