@@ -1,0 +1,43 @@
+{
+  "audit_trail": [
+    {
+      "action": "CREATE",
+      "detail": "Initial isolated lease epoch=1 created from claim_commit=86927271",
+      "epoch": 1,
+      "expected_head_oid": "86927271c362cb7e85066b381485a057bb78f1ea",
+      "fencing_token": 1,
+      "lease_id": "lease-932e53aaabbc4927",
+      "operation_id": "op-dy-dev-001-05-lease-create1",
+      "owner_id": "executor-r1-live",
+      "seq": 1,
+      "timestamp": "2026-12-25T05:00:00Z"
+    }
+  ],
+  "claim_blob_sha": "159b7f645317828e1b82370b35a7b103daa62019",
+  "claim_commit_sha": "86927271c362cb7e85066b381485a057bb78f1ea",
+  "claim_key": "DY-DEV-904-03@r2",
+  "epoch": 1,
+  "expires_at": "2026-12-25T05:05:00Z",
+  "fencing_token": 1,
+  "formal_execution_authorized": false,
+  "heartbeat_interval_seconds": 60,
+  "issued_at": "2026-12-25T05:00:00Z",
+  "last_heartbeat_at": "2026-12-25T05:00:00Z",
+  "lease_id": "lease-932e53aaabbc4927",
+  "lease_ttl_seconds": 300,
+  "namespace": "simulated",
+  "operation_id": "op-dy-dev-001-05-lease-create1",
+  "owner_id": "executor-r1-live",
+  "previous_epoch": null,
+  "previous_lease_id": null,
+  "repo": "2199209986/DouyinAIStudio",
+  "revision": 2,
+  "schema_version": "1.0",
+  "status": "ACTIVE",
+  "task_blob_sha": "b0964bf49acbd696fb6930899a65ad884bd32245",
+  "task_commit_sha": "153283e4337355175abfaf7b49355f9a3c8a6314",
+  "task_content_sha256": "68a97d5056a8bcb7ce872299b9447e870c3eabf17416fb85e99182f3c54c4006",
+  "task_id": "DY-DEV-904-03",
+  "task_kind": "engineering",
+  "task_path": "11_Tests/sandbox_probes/dy_dev_001_04_tasks/DY-DEV-904-03_r2.task.json"
+}
