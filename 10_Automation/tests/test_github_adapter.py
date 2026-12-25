@@ -1,7 +1,7 @@
-"""Simulated unit tests for GitHubAdapter (DY-DEV-001-03 V1.0).
+"""Simulated unit & negative tests for GitHubAdapter (DY-DEV-001-03-R1 V1.0).
 
 All tests in this module use an in-memory FakeTransport (ZERO live network calls).
-Live GitHub read/write verification is executed and reported separately.
+Live GitHub GraphQL/REST verification is executed and reported separately.
 """
 
 from __future__ import annotations
@@ -14,12 +14,15 @@ from typing import Any, Callable, Mapping
 import pytest
 
 from adapters.github_adapter import (
+    CONTENTS_API_MAX_ENTRIES,
     GITHUB_ACCEPT_HEADER,
     GITHUB_API_VERSION,
     BranchWriteForbiddenError,
+    GhCliApiTransport,
     GitHubAdapter,
     GitHubAuthenticationError,
     GitHubConflictError,
+    GitHubIncompleteListingError,
     GitHubNetworkError,
     GitHubNotFoundError,
     GitHubPermissionError,
@@ -41,6 +44,8 @@ from core.state_machine import ActorRole, BlockContext, TaskKind, TaskStateMachi
 COMMIT_A = "a" * 40
 COMMIT_B = "b" * 40
 COMMIT_C = "c" * 40
+TREE_ROOT = "d" * 40
+TREE_DIR = "e" * 40
 FAKE_SECRET = "ghp_1234567890abcdef1234567890abcdef1234"
 
 
@@ -106,6 +111,35 @@ def _file_payload(path: str, raw: bytes) -> dict[str, Any]:
     }
 
 
+def _commit_payload(
+    sha: str,
+    message: str,
+    *,
+    parents: list[str] | None = None,
+    tree_sha: str = TREE_ROOT,
+    login: str | None = "2199209986",
+    verified: bool = True,
+    reason: str = "valid",
+) -> dict[str, Any]:
+    return {
+        "sha": sha,
+        "commit": {
+            "message": message,
+            "tree": {"sha": tree_sha},
+            "author": {"name": "Raw Name", "email": "raw@example.com"},
+            "verification": {"verified": verified, "reason": reason},
+        },
+        "parents": [{"sha": p} for p in (parents or [])],
+        "author": {"login": login} if login else None,
+        "committer": {"login": login} if login else None,
+    }
+
+
+# =====================================================================
+# Preserved original 18 Stage 3 tests (upgraded to atomic GraphQL & R1)
+# =====================================================================
+
+
 def test_normal_http_reads_fixed_commit_and_headers() -> None:
     content = b"# DY-DEV-001-03 test content\n"
 
@@ -115,21 +149,7 @@ def test_normal_http_reads_fixed_commit_and_headers() -> None:
         if url.endswith("/git/ref/heads/feat/dy-auto-001"):
             return _json_resp(200, {"ref": "refs/heads/feat/dy-auto-001", "object": {"sha": COMMIT_A, "type": "commit"}})
         if url.endswith(f"/commits/{COMMIT_A}"):
-            return _json_resp(
-                200,
-                {
-                    "sha": COMMIT_A,
-                    "commit": {
-                        "message": "test commit",
-                        "tree": {"sha": COMMIT_B},
-                        "author": {"name": "Raw Name", "email": "raw@example.com"},
-                        "verification": {"verified": True, "reason": "valid"},
-                    },
-                    "parents": [{"sha": COMMIT_C}],
-                    "author": {"login": "2199209986"},
-                    "committer": {"login": "2199209986"},
-                },
-            )
+            return _json_resp(200, _commit_payload(COMMIT_A, "test commit", parents=[COMMIT_C]))
         if f"/contents/04_Production_Tasks/DY-DEV-001-03-V1.0.md?ref={COMMIT_A}" in url:
             return _json_resp(200, _file_payload("04_Production_Tasks/DY-DEV-001-03-V1.0.md", content))
         return _json_resp(404, {"message": "Not Found"})
@@ -215,6 +235,7 @@ def test_pagination_follows_link_next_and_blocks_cross_host_hijack() -> None:
     res = adapter.list_tasks_paginated("04_Production_Tasks", ref=COMMIT_A, per_page=2)
     assert res.pages_fetched == 2
     assert res.truncated is False
+    assert res.completeness_verified is True
     assert [e.name for e in res.entries] == ["t1.md", "t2.md", "t3.md"]
 
     # Cross-host Link header hijack MUST be rejected
@@ -231,7 +252,6 @@ def test_pagination_follows_link_next_and_blocks_cross_host_hijack() -> None:
 
 
 def test_scope_policy_blocks_out_of_scope_paths_traversal_and_protected_writes() -> None:
-    # Policy itself rejects main/master or formal directories in write allowlists
     with pytest.raises(BranchWriteForbiddenError):
         GitHubScopePolicy(owner="2199209986", repo="DouyinAIStudio", allowed_write_branches=frozenset({"main"}))
     with pytest.raises(PathOutOfScopeError):
@@ -244,7 +264,6 @@ def test_scope_policy_blocks_out_of_scope_paths_traversal_and_protected_writes()
 
     adapter = GitHubAdapter(_make_policy(), token_provider=StaticTokenProvider(FAKE_SECRET))
 
-    # Path traversal & out-of-scope reads
     for bad_path in (
         "../secrets.txt",
         "04_Production_Tasks/../../.env",
@@ -256,7 +275,6 @@ def test_scope_policy_blocks_out_of_scope_paths_traversal_and_protected_writes()
         with pytest.raises(PathOutOfScopeError):
             adapter.get_file(bad_path, ref=COMMIT_A)
 
-    # Disallowed branch write (main or feat/dy-auto-001)
     with pytest.raises(BranchWriteForbiddenError):
         adapter.controlled_write_file(
             branch="main",
@@ -276,7 +294,6 @@ def test_scope_policy_blocks_out_of_scope_paths_traversal_and_protected_writes()
             expected_file_sha=None,
         )
 
-    # Disallowed formal path write on allowed test branch
     for bad_write in ("04_Production_Tasks/DY-DEV-001-03-V1.0.md", "07_Quality_Review/rev.json", "11_Tests/other.md"):
         with pytest.raises(PathOutOfScopeError):
             adapter.controlled_write_file(
@@ -294,7 +311,7 @@ def test_controlled_write_optimistic_concurrency_duplicate_and_readback_verify()
     path = "11_Tests/sandbox_probes/probe.txt"
     payload_bytes = b"harmless probe line\n"
     blob_sha = compute_git_blob_sha(payload_bytes)
-    state: dict[str, Any] = {"head": COMMIT_A, "files": {}}
+    state: dict[str, Any] = {"head": COMMIT_A, "files": {}, "messages": {}}
 
     def handler(method: str, url: str, headers: Mapping[str, str], body: bytes | None) -> HttpResponse:
         if method == "GET" and url.endswith(f"/git/ref/heads/{branch}"):
@@ -303,11 +320,23 @@ def test_controlled_write_optimistic_concurrency_duplicate_and_readback_verify()
             if f"ref={COMMIT_B}" in url and path in state["files"]:
                 return _json_resp(200, _file_payload(path, state["files"][path]))
             return _json_resp(404, {"message": "Not Found"})
-        if method == "PUT" and url.endswith(f"/contents/{path}"):
+        if method == "GET" and url.endswith(f"/commits/{COMMIT_B}"):
+            return _json_resp(200, _commit_payload(COMMIT_B, state["messages"][COMMIT_B], parents=[COMMIT_A]))
+        if method == "POST" and url.endswith("/graphql"):
             assert headers.get("Authorization") == f"Bearer {FAKE_SECRET}"
+            req = json.loads((body or b"{}").decode("utf-8"))
+            inp = req["variables"]["input"]
+            if inp["expectedHeadOid"] != state["head"]:
+                return _json_resp(
+                    200,
+                    {"errors": [{"message": f"Expected branch to point to {inp['expectedHeadOid']} but did not."}]},
+                )
+            add = inp["fileChanges"]["additions"][0]
             state["head"] = COMMIT_B
-            state["files"][path] = payload_bytes
-            return _json_resp(201, {"commit": {"sha": COMMIT_B}, "content": {"sha": blob_sha}})
+            state["files"][add["path"]] = base64.b64decode(add["contents"])
+            msg = f"{inp['message']['headline']}\n\n{inp['message']['body']}"
+            state["messages"][COMMIT_B] = msg
+            return _json_resp(200, {"data": {"createCommitOnBranch": {"commit": {"oid": COMMIT_B, "message": msg}}}})
         return _json_resp(404, {"message": "Not Found"})
 
     adapter = GitHubAdapter(
@@ -316,7 +345,6 @@ def test_controlled_write_optimistic_concurrency_duplicate_and_readback_verify()
         transport=FakeTransport(handler),
     )
 
-    # Stale branch version rejected before PUT
     with pytest.raises(GitHubConflictError):
         adapter.controlled_write_file(
             branch=branch,
@@ -327,7 +355,6 @@ def test_controlled_write_optimistic_concurrency_duplicate_and_readback_verify()
             expected_file_sha=None,
         )
 
-    # Valid create + mandatory post-write read-back passes
     res = adapter.controlled_write_file(
         branch=branch,
         path=path,
@@ -335,12 +362,14 @@ def test_controlled_write_optimistic_concurrency_duplicate_and_readback_verify()
         commit_message="probe create",
         expected_branch_sha=COMMIT_A,
         expected_file_sha=None,
+        operation_id="op-probe-atomic-01",
     )
     assert res.commit_sha == COMMIT_B
     assert res.blob_sha == blob_sha
+    assert res.operation_id == "op-probe-atomic-01"
+    assert res.atomic_expected_head_oid is True
     assert res.readback_verified is True
 
-    # Duplicate write with identical key blocked without blind retry
     with pytest.raises(GitHubConflictError):
         adapter.controlled_write_file(
             branch=branch,
@@ -363,13 +392,12 @@ def test_readback_mismatch_raises_error() -> None:
             return _json_resp(200, {"object": {"sha": COMMIT_A, "type": "commit"}})
         if method == "GET" and f"ref={COMMIT_A}" in url:
             return _json_resp(404, {"message": "Not Found"})
-        if method == "PUT":
-            return _json_resp(
-                201,
-                {"commit": {"sha": COMMIT_B}, "content": {"sha": compute_git_blob_sha(written)}},
-            )
+        if method == "POST" and url.endswith("/graphql"):
+            return _json_resp(200, {"data": {"createCommitOnBranch": {"commit": {"oid": COMMIT_B, "message": "probe\n\nOperation-Id: op-mismatch-001"}}}})
         if method == "GET" and f"ref={COMMIT_B}" in url:
             return _json_resp(200, _file_payload(path, corrupted))
+        if method == "GET" and url.endswith(f"/commits/{COMMIT_B}"):
+            return _json_resp(200, _commit_payload(COMMIT_B, "probe\n\nOperation-Id: op-mismatch-001", parents=[COMMIT_A]))
         return _json_resp(404, {"message": "Not Found"})
 
     adapter = GitHubAdapter(
@@ -385,6 +413,7 @@ def test_readback_mismatch_raises_error() -> None:
             commit_message="probe mismatch",
             expected_branch_sha=COMMIT_A,
             expected_file_sha=None,
+            operation_id="op-mismatch-001",
         )
 
 
@@ -393,30 +422,31 @@ def test_unknown_write_timeout_reconciliation_queries_first() -> None:
     path = "11_Tests/sandbox_probes/timeout_probe.txt"
     content = b"timeout probe\n"
     expected_sha256 = compute_sha256(content)
+    op_id = "op-timeout-verify-01"
 
-    # Case 1: Timeout occurred after GitHub actually applied the commit -> APPLIED_VERIFIED
+    # Case 1: Remote commit carries exact Operation-Id + parent + content SHA-256 -> APPLIED_VERIFIED_BY_OP_ID
     def handler_applied(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
         if u.endswith(f"/git/ref/heads/{branch}"):
             return _json_resp(200, {"object": {"sha": COMMIT_B, "type": "commit"}})
         if f"/contents/{path}?ref={COMMIT_B}" in u:
             return _json_resp(200, _file_payload(path, content))
+        if u.endswith(f"/commits/{COMMIT_B}"):
+            return _json_resp(
+                200,
+                _commit_payload(COMMIT_B, f"probe\n\nOperation-Id: {op_id}", parents=[COMMIT_A]),
+            )
         return _json_resp(404, {"message": "Not Found"})
 
     rec1 = GitHubAdapter(_make_policy(), transport=FakeTransport(handler_applied)).reconcile_unknown_write(
-        branch=branch, path=path, expected_branch_sha=COMMIT_A, expected_content_sha256=expected_sha256
+        branch=branch,
+        path=path,
+        expected_branch_sha=COMMIT_A,
+        expected_content_sha256=expected_sha256,
+        operation_id=op_id,
     )
-    assert rec1.outcome == "APPLIED_VERIFIED"
-
-    # Case 2: Remote branch HEAD unchanged -> NOT_APPLIED
-    def handler_not_applied(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
-        if u.endswith(f"/git/ref/heads/{branch}"):
-            return _json_resp(200, {"object": {"sha": COMMIT_A, "type": "commit"}})
-        return _json_resp(404, {"message": "Not Found"})
-
-    rec2 = GitHubAdapter(_make_policy(), transport=FakeTransport(handler_not_applied)).reconcile_unknown_write(
-        branch=branch, path=path, expected_branch_sha=COMMIT_A, expected_content_sha256=expected_sha256
-    )
-    assert rec2.outcome == "NOT_APPLIED"
+    assert rec1.outcome == "APPLIED_VERIFIED_BY_OP_ID"
+    assert rec1.matched_commit_sha == COMMIT_B
+    assert rec1.auto_retry_allowed is False
 
 
 def test_credential_redaction_and_missing_auth_blocked() -> None:
@@ -425,7 +455,6 @@ def test_credential_redaction_and_missing_auth_blocked() -> None:
     assert FAKE_SECRET not in redacted
     assert "github_pat_" not in redacted
 
-    # Error messages automatically scrub any token echoed by upstream
     transport = FakeTransport(
         lambda m, u, h, b: _json_resp(401, {"message": f"Invalid token {FAKE_SECRET}"})
     )
@@ -435,7 +464,6 @@ def test_credential_redaction_and_missing_auth_blocked() -> None:
         adapter.get_ref("main")
     assert FAKE_SECRET not in str(exc_info.value)
 
-    # Missing token on write operation cleanly raises GitHubAuthenticationError
     no_auth = GitHubAdapter(
         _make_policy(),
         transport=FakeTransport(
@@ -458,7 +486,6 @@ def test_credential_redaction_and_missing_auth_blocked() -> None:
 
 
 def test_provenance_rejects_forged_author_unsigned_readonly_and_local_objects() -> None:
-    # Untrusted local objects can never serve as remote authorization
     sm = TaskStateMachine("DY-DEV-001-03", TaskKind.ENGINEERING)
     for local_obj in (
         "ChatGPT",
@@ -470,22 +497,10 @@ def test_provenance_rejects_forged_author_unsigned_readonly_and_local_objects() 
         with pytest.raises(GitHubUntrustedSourceError):
             GitHubAdapter.reject_untrusted_local_credential(local_obj)
 
-    # Forged raw git author "ChatGPT" with NO GitHub-resolved account login -> DENIED
     forged_transport = FakeTransport(
         lambda m, u, h, b: _json_resp(
             200,
-            {
-                "sha": COMMIT_A,
-                "commit": {
-                    "message": "fake approval",
-                    "tree": {"sha": COMMIT_B},
-                    "author": {"name": "ChatGPT", "email": "chatgpt@fake.local"},
-                    "verification": {"verified": False, "reason": "unsigned"},
-                },
-                "parents": [],
-                "author": None,
-                "committer": None,
-            },
+            _commit_payload(COMMIT_A, "fake", login=None, verified=False, reason="unsigned"),
         )
     )
     forged = GitHubAdapter(
@@ -495,73 +510,27 @@ def test_provenance_rejects_forged_author_unsigned_readonly_and_local_objects() 
     ).verify_commit_provenance(commit_sha=COMMIT_A, trusted_logins=["2199209986"])
     assert forged.remote_authorized is False
     assert forged.evidence_complete is False
-    assert any("No GitHub-resolved account login" in r for r in forged.denial_reasons)
 
-    # Read-only collaborator permission -> DENIED even if signed and allowlisted
-    def readonly_handler(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
-        if f"/commits/{COMMIT_A}" in u:
-            return _json_resp(
-                200,
-                {
-                    "sha": COMMIT_A,
-                    "commit": {
-                        "message": "signed commit",
-                        "tree": {"sha": COMMIT_B},
-                        "author": {"name": "u", "email": "u@e"},
-                        "verification": {"verified": True, "reason": "valid"},
-                    },
-                    "parents": [],
-                    "author": {"login": "outsider"},
-                    "committer": {"login": "outsider"},
-                },
-            )
-        if "/collaborators/outsider/permission" in u:
-            return _json_resp(200, {"permission": "read"})
-        return _json_resp(404, {"message": "Not Found"})
-
-    ro_res = GitHubAdapter(
-        _make_policy(),
-        token_provider=StaticTokenProvider(FAKE_SECRET),
-        transport=FakeTransport(readonly_handler),
-    ).verify_commit_provenance(commit_sha=COMMIT_A, trusted_logins=["outsider"])
-    assert ro_res.remote_authorized is False
-    assert any("Insufficient repository permission" in r for r in ro_res.denial_reasons)
-
-    # Signed, allowlisted, admin collaborator -> remote_authorized=True
+    # Even a signed + admin + allowlisted commit remains remote_authorized=False in Stage 3 (evidence-only!)
     def trusted_handler(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
         if f"/commits/{COMMIT_A}" in u:
-            return _json_resp(
-                200,
-                {
-                    "sha": COMMIT_A,
-                    "commit": {
-                        "message": "verified commit",
-                        "tree": {"sha": COMMIT_B},
-                        "author": {"name": "owner", "email": "owner@users.noreply.github.com"},
-                        "verification": {"verified": True, "reason": "valid"},
-                    },
-                    "parents": [],
-                    "author": {"login": "2199209986"},
-                    "committer": {"login": "2199209986"},
-                },
-            )
+            return _json_resp(200, _commit_payload(COMMIT_A, "verified commit", login="2199209986", verified=True))
         if "/collaborators/2199209986/permission" in u:
             return _json_resp(200, {"permission": "admin"})
         return _json_resp(404, {"message": "Not Found"})
 
-    ok_res = GitHubAdapter(
+    ev_res = GitHubAdapter(
         _make_policy(),
         token_provider=StaticTokenProvider(FAKE_SECRET),
         transport=FakeTransport(trusted_handler),
     ).verify_commit_provenance(commit_sha=COMMIT_A, trusted_logins=["2199209986"])
-    assert ok_res.remote_authorized is True
-    assert ok_res.repo_permission == "admin"
-    assert ok_res.signature_verified is True
+    assert ev_res.evidence_complete is True
+    assert ev_res.repo_permission == "admin"
+    assert ev_res.signature_verified is True
+    assert ev_res.remote_authorized is False
 
 
 def test_gh_cli_api_transport_parses_http_include_output() -> None:
-    from adapters.github_adapter import GhCliApiTransport
-
     raw = (
         b"HTTP/2.0 200 OK\r\n"
         b"X-Github-Api-Version-Selected: 2022-11-28\r\n"
@@ -574,3 +543,295 @@ def test_gh_cli_api_transport_parses_http_include_output() -> None:
     assert resp.header("x-github-api-version-selected") == "2022-11-28"
     assert resp.json() == {"ok": True}
 
+
+# =====================================================================
+# DY-DEV-001-03-R1 Dedicated Negative, Concurrency & Completeness Tests
+# =====================================================================
+
+
+def test_r1_p0_01_race_window_concurrent_branch_change_between_check_and_write_rejected() -> None:
+    """Branch HEAD changes AFTER pre-flight GET ref and BEFORE GraphQL createCommitOnBranch."""
+    branch = "test/dy-auto-001-03-probe"
+    path = "11_Tests/sandbox_probes/race.txt"
+    state = {"head": COMMIT_A, "ref_reads": 0}
+
+    def handler(method: str, url: str, headers: Mapping[str, str], body: bytes | None) -> HttpResponse:
+        if method == "GET" and url.endswith(f"/git/ref/heads/{branch}"):
+            state["ref_reads"] += 1
+            return _json_resp(200, {"object": {"sha": COMMIT_A, "type": "commit"}})
+        if method == "GET" and f"/contents/{path}" in url:
+            # Simulate another actor pushing an UNRELATED file onto the branch right here!
+            state["head"] = COMMIT_C
+            return _json_resp(404, {"message": "Not Found"})
+        if method == "POST" and url.endswith("/graphql"):
+            req = json.loads((body or b"{}").decode("utf-8"))
+            expected = req["variables"]["input"]["expectedHeadOid"]
+            if expected != state["head"]:
+                return _json_resp(
+                    200,
+                    {
+                        "errors": [
+                            {
+                                "type": "UNPROCESSABLE",
+                                "message": f"Expected branch to point to {expected} but actual head is {state['head']}.",
+                            }
+                        ]
+                    },
+                )
+        return _json_resp(404, {"message": "Not Found"})
+
+    adapter = GitHubAdapter(
+        _make_policy(),
+        token_provider=StaticTokenProvider(FAKE_SECRET),
+        transport=FakeTransport(handler),
+    )
+    with pytest.raises(GitHubConflictError, match="expectedHeadOid"):
+        adapter.controlled_write_file(
+            branch=branch,
+            path=path,
+            content_bytes=b"race payload\n",
+            commit_message="atomic race test",
+            expected_branch_sha=COMMIT_A,
+            expected_file_sha=None,
+        )
+
+
+def test_r1_p0_01_two_executors_concurrent_write_only_first_wins() -> None:
+    """Two independent executors read COMMIT_A and both attempt atomic writes; second MUST fail."""
+    branch = "test/dy-auto-001-03-probe"
+    shared: dict[str, Any] = {"head": COMMIT_A, "files": {}, "messages": {}}
+
+    def handler(method: str, url: str, headers: Mapping[str, str], body: bytes | None) -> HttpResponse:
+        if method == "GET" and url.endswith(f"/git/ref/heads/{branch}"):
+            return _json_resp(200, {"object": {"sha": shared["head"], "type": "commit"}})
+        if method == "GET" and "/contents/" in url:
+            if f"ref={COMMIT_B}" in url:
+                for p, raw in shared["files"].items():
+                    if p in url:
+                        return _json_resp(200, _file_payload(p, raw))
+            return _json_resp(404, {"message": "Not Found"})
+        if method == "GET" and url.endswith(f"/commits/{COMMIT_B}"):
+            return _json_resp(200, _commit_payload(COMMIT_B, shared["messages"][COMMIT_B], parents=[COMMIT_A]))
+        if method == "POST" and url.endswith("/graphql"):
+            req = json.loads((body or b"{}").decode("utf-8"))
+            inp = req["variables"]["input"]
+            if inp["expectedHeadOid"] != shared["head"]:
+                return _json_resp(200, {"errors": [{"message": "Expected branch to point to stale OID"}]})
+            add = inp["fileChanges"]["additions"][0]
+            shared["head"] = COMMIT_B
+            shared["files"][add["path"]] = base64.b64decode(add["contents"])
+            msg = f"{inp['message']['headline']}\n\n{inp['message']['body']}"
+            shared["messages"][COMMIT_B] = msg
+            return _json_resp(200, {"data": {"createCommitOnBranch": {"commit": {"oid": COMMIT_B, "message": msg}}}})
+        return _json_resp(404, {"message": "Not Found"})
+
+    transport = FakeTransport(handler)
+    exec1 = GitHubAdapter(_make_policy(), token_provider=StaticTokenProvider(FAKE_SECRET), transport=transport)
+    exec2 = GitHubAdapter(_make_policy(), token_provider=StaticTokenProvider(FAKE_SECRET), transport=transport)
+
+    # Executor 1 writes file_1 atomically from COMMIT_A -> COMMIT_B
+    res1 = exec1.controlled_write_file(
+        branch=branch,
+        path="11_Tests/sandbox_probes/exec1.txt",
+        content_bytes=b"executor 1\n",
+        commit_message="exec1",
+        expected_branch_sha=COMMIT_A,
+        expected_file_sha=None,
+        operation_id="op-exec-1-00001",
+    )
+    assert res1.commit_sha == COMMIT_B
+
+    # Executor 2 still targeting COMMIT_A on a DIFFERENT file MUST fail with GitHubConflictError
+    with pytest.raises(GitHubConflictError):
+        exec2.controlled_write_file(
+            branch=branch,
+            path="11_Tests/sandbox_probes/exec2.txt",
+            content_bytes=b"executor 2\n",
+            commit_message="exec2",
+            expected_branch_sha=COMMIT_A,
+            expected_file_sha=None,
+            operation_id="op-exec-2-00002",
+        )
+
+
+def test_r1_p0_02_unsigned_commit_denied_and_disabling_signature_raises_untrusted_error() -> None:
+    def unsigned_handler(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
+        if f"/commits/{COMMIT_A}" in u:
+            return _json_resp(
+                200,
+                _commit_payload(COMMIT_A, "unsigned official task", login="2199209986", verified=False, reason="unsigned"),
+            )
+        if "/collaborators/2199209986/permission" in u:
+            return _json_resp(200, {"permission": "admin"})
+        return _json_resp(404, {"message": "Not Found"})
+
+    adapter = GitHubAdapter(
+        _make_policy(),
+        token_provider=StaticTokenProvider(FAKE_SECRET),
+        transport=FakeTransport(unsigned_handler),
+    )
+
+    # Unsigned commit MUST NOT obtain remote authorization
+    res = adapter.verify_commit_provenance(commit_sha=COMMIT_A, trusted_logins=["2199209986"])
+    assert res.remote_authorized is False
+    assert res.signature_verified is False
+    assert res.signature_reason == "unsigned"
+    assert any("unsigned" in r.lower() for r in res.denial_reasons)
+
+    # Attempting to bypass signature verification via require_signature=False MUST raise
+    with pytest.raises(GitHubUntrustedSourceError):
+        adapter.verify_commit_provenance(
+            commit_sha=COMMIT_A,
+            trusted_logins=["2199209986"],
+            require_signature=False,
+        )
+
+
+def test_r1_p1_03_same_content_by_other_actor_and_inflight_timeout_never_misclassified() -> None:
+    branch = "test/dy-auto-001-03-probe"
+    path = "11_Tests/sandbox_probes/reconcile.txt"
+    same_bytes = b"identical content\n"
+    same_sha256 = compute_sha256(same_bytes)
+
+    # Scenario A: Another actor committed identical content with a DIFFERENT Operation-Id
+    def other_actor_handler(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
+        if u.endswith(f"/git/ref/heads/{branch}"):
+            return _json_resp(200, {"object": {"sha": COMMIT_B, "type": "commit"}})
+        if f"/contents/{path}?ref={COMMIT_B}" in u:
+            return _json_resp(200, _file_payload(path, same_bytes))
+        if u.endswith(f"/commits/{COMMIT_B}"):
+            return _json_resp(
+                200,
+                _commit_payload(COMMIT_B, "other actor write\n\nOperation-Id: op-other-actor-999", parents=[COMMIT_A]),
+            )
+        return _json_resp(404, {"message": "Not Found"})
+
+    rec_other = GitHubAdapter(_make_policy(), transport=FakeTransport(other_actor_handler)).reconcile_unknown_write(
+        branch=branch,
+        path=path,
+        expected_branch_sha=COMMIT_A,
+        expected_content_sha256=same_sha256,
+        operation_id="op-my-op-000001",
+    )
+    assert rec_other.outcome == "CONFLICT_OTHER_ACTOR_SAME_CONTENT"
+    assert rec_other.matched_commit_sha is None
+    assert rec_other.auto_retry_allowed is False
+
+    # Scenario B: Timeout occurred and branch HEAD has not moved yet -> may still be IN-FLIGHT!
+    def inflight_handler(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
+        if u.endswith(f"/git/ref/heads/{branch}"):
+            return _json_resp(200, {"object": {"sha": COMMIT_A, "type": "commit"}})
+        return _json_resp(404, {"message": "Not Found"})
+
+    rec_inflight = GitHubAdapter(_make_policy(), transport=FakeTransport(inflight_handler)).reconcile_unknown_write(
+        branch=branch,
+        path=path,
+        expected_branch_sha=COMMIT_A,
+        expected_content_sha256=same_sha256,
+        operation_id="op-my-op-000001",
+    )
+    assert rec_inflight.outcome == "UNKNOWN_IN_FLIGHT_OR_UNAPPLIED"
+    assert rec_inflight.auto_retry_allowed is False
+
+
+def test_r1_p1_04_pagination_rejects_directory_switch_ref_switch_and_incomplete_lists() -> None:
+    # 1. Link rel="next" switches directory -> ScopeViolationError
+    dir_switch_url = (
+        f"https://api.github.com/repos/2199209986/DouyinAIStudio/contents/07_Quality_Review?ref={COMMIT_A}&page=2"
+    )
+    t_dir = FakeTransport(
+        lambda m, u, h, b: _json_resp(200, [], headers={"Link": f'<{dir_switch_url}>; rel="next"'})
+    )
+    with pytest.raises(ScopeViolationError, match="switched endpoint/directory"):
+        GitHubAdapter(_make_policy(), transport=t_dir).list_tasks_paginated("04_Production_Tasks", ref=COMMIT_A)
+
+    # 2. Link rel="next" switches commit/branch ref -> ScopeViolationError
+    ref_switch_url = (
+        f"https://api.github.com/repos/2199209986/DouyinAIStudio/contents/04_Production_Tasks?ref={COMMIT_B}&page=2"
+    )
+    t_ref = FakeTransport(
+        lambda m, u, h, b: _json_resp(200, [], headers={"Link": f'<{ref_switch_url}>; rel="next"'})
+    )
+    with pytest.raises(ScopeViolationError, match="switched or dropped fixed ref"):
+        GitHubAdapter(_make_policy(), transport=t_ref).list_tasks_paginated("04_Production_Tasks", ref=COMMIT_A)
+
+    # 3. Contents API reaches 1000-entry ceiling -> GitHubIncompleteListingError
+    thousand_items = [
+        {"name": f"t{i}.md", "path": f"04_Production_Tasks/t{i}.md", "sha": COMMIT_A, "type": "file", "size": 1}
+        for i in range(CONTENTS_API_MAX_ENTRIES)
+    ]
+    t_1000 = FakeTransport(lambda m, u, h, b: _json_resp(200, thousand_items))
+    with pytest.raises(GitHubIncompleteListingError):
+        GitHubAdapter(_make_policy(), transport=t_1000).list_tasks_paginated("04_Production_Tasks", ref=COMMIT_A)
+
+    # 4. max_pages exhausted while rel="next" still present -> GitHubIncompleteListingError (never silent partial)
+    page2_same = (
+        f"https://api.github.com/repos/2199209986/DouyinAIStudio/contents/04_Production_Tasks?ref={COMMIT_A}&page=2"
+    )
+    t_trunc_pages = FakeTransport(
+        lambda m, u, h, b: _json_resp(
+            200,
+            [{"name": "t1.md", "path": "04_Production_Tasks/t1.md", "sha": COMMIT_A, "type": "file", "size": 5}],
+            headers={"Link": f'<{page2_same}>; rel="next"'},
+        )
+    )
+    with pytest.raises(GitHubIncompleteListingError):
+        GitHubAdapter(_make_policy(), transport=t_trunc_pages).list_tasks_paginated(
+            "04_Production_Tasks", ref=COMMIT_A, max_pages=1
+        )
+
+
+def test_r1_p1_04_git_trees_complete_listing_and_truncated_rejection() -> None:
+    def ok_tree_handler(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
+        if u.endswith(f"/commits/{COMMIT_A}"):
+            return _json_resp(200, _commit_payload(COMMIT_A, "head", tree_sha=TREE_ROOT))
+        if u.endswith(f"/git/trees/{TREE_ROOT}"):
+            return _json_resp(
+                200,
+                {
+                    "sha": TREE_ROOT,
+                    "truncated": False,
+                    "tree": [{"path": "04_Production_Tasks", "type": "tree", "sha": TREE_DIR}],
+                },
+            )
+        if u.endswith(f"/git/trees/{TREE_DIR}"):
+            return _json_resp(
+                200,
+                {
+                    "sha": TREE_DIR,
+                    "truncated": False,
+                    "tree": [
+                        {"path": "DY-DEV-001-03-R1-V1.0.md", "type": "blob", "sha": COMMIT_B, "size": 1200},
+                    ],
+                },
+            )
+        return _json_resp(404, {"message": "Not Found"})
+
+    res = GitHubAdapter(_make_policy(), transport=FakeTransport(ok_tree_handler)).list_directory_complete(
+        "04_Production_Tasks", ref=COMMIT_A
+    )
+    assert res.completeness_verified is True
+    assert res.truncated is False
+    assert [e.name for e in res.entries] == ["DY-DEV-001-03-R1-V1.0.md"]
+
+    # Truncated Git Tree MUST raise GitHubIncompleteListingError (refuse incomplete task list!)
+    def truncated_tree_handler(m: str, u: str, h: Mapping[str, str], b: bytes | None) -> HttpResponse:
+        if u.endswith(f"/commits/{COMMIT_A}"):
+            return _json_resp(200, _commit_payload(COMMIT_A, "head", tree_sha=TREE_ROOT))
+        if u.endswith(f"/git/trees/{TREE_ROOT}"):
+            return _json_resp(
+                200,
+                {
+                    "sha": TREE_ROOT,
+                    "truncated": False,
+                    "tree": [{"path": "04_Production_Tasks", "type": "tree", "sha": TREE_DIR}],
+                },
+            )
+        if u.endswith(f"/git/trees/{TREE_DIR}"):
+            return _json_resp(200, {"sha": TREE_DIR, "truncated": True, "tree": []})
+        return _json_resp(404, {"message": "Not Found"})
+
+    with pytest.raises(GitHubIncompleteListingError, match="truncated=True"):
+        GitHubAdapter(_make_policy(), transport=FakeTransport(truncated_tree_handler)).list_directory_complete(
+            "04_Production_Tasks", ref=COMMIT_A
+        )

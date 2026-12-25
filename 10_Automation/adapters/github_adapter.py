@@ -1,22 +1,27 @@
-"""Controlled GitHub REST API communication adapter (DY-DEV-001-03 V1.0).
+"""Controlled GitHub REST & GraphQL API communication adapter (DY-DEV-001-03-R1 V1.0).
 
 Official interface baseline:
 - GitHub REST API version: 2022-11-28 (X-GitHub-Api-Version: 2022-11-28)
-- Accept header: application/vnd.github+json
-- Transport: Python stdlib urllib.request (injectable HttpTransport for deterministic testing)
+- GitHub GraphQL API: POST https://api.github.com/graphql (`createCommitOnBranch` with atomic `expectedHeadOid`)
+- Git Trees API: GET /repos/{owner}/{repo}/git/trees/{tree_sha} (explicit `truncated` completeness flag)
+- Transport: zero-token-exposure `GhCliApiTransport` (official `gh api`) or stdlib `UrllibHttpTransport`
 
-Security & stage-boundary guarantees:
-- Strict repository, branch, and path scope enforcement (main/master and formal task/review
-  directories are hard-blocked from writes).
-- Credentials are read strictly on-demand from authorized local providers and are NEVER logged,
-  serialized, embedded in exceptions, or written to the repository.
-- Controlled writes require expected branch SHA + expected file SHA (optimistic concurrency),
-  forbid blind retries on unknown network/timeout outcomes (query remote state first), and
-  enforce mandatory post-write read-back verification at the returned commit SHA.
-- Trusted provenance boundary: raw git author strings, JSON status/reviewer strings, local
-  ActorRole enums, BlockContext/trusted flags, and legacy READY mappings are NEVER treated as
-  remote authorization. Missing or unverifiable GitHub identity/permission evidence is
-  default-denied (remote_authorized=False).
+R1 Security & distributed-systems guarantees:
+- P0-01: Controlled writes use official GraphQL `createCommitOnBranch` with atomic server-side
+  `expectedHeadOid` (closing the GET-HEAD -> PUT-contents TOCTOU race window). Any concurrent
+  commit on the branch (even to another file) is atomically rejected with GitHubConflictError.
+- P0-02: Stage 3 outputs verifiable GitHub provenance evidence ONLY (`remote_authorized` is
+  hard-denied `False` in Stage 3). Disabling signature verification (`require_signature=False`)
+  is strictly rejected with GitHubUntrustedSourceError.
+- P1-03: Every write embeds a unique verifiable `Operation-Id: <op_id>` trailer in the commit
+  message. Unknown-outcome reconciliation (`reconcile_unknown_write`) NEVER assumes success from
+  identical content alone (catches same-content writes by another actor) and NEVER assumes
+  not-applied from unchanged HEAD alone (accounts for in-flight requests); `auto_retry_allowed`
+  is always False.
+- P1-04: Complete task directory listing uses the Git Trees API with fail-closed `truncated`
+  checking (`list_directory_complete`). Paginated Contents listing (`list_tasks_paginated`)
+  strictly verifies `Link rel="next"` preserves exact host, endpoint, directory, and fixed `ref`,
+  and raises `GitHubIncompleteListingError` on `>= 1000` entries or incomplete pagination.
 - Stage 3 stop gate: no lease locks, no Worker, no scheduler, no event wakeup, no publishing.
 """
 
@@ -33,14 +38,21 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence
 
 GITHUB_API_BASE_URL = "https://api.github.com"
+GITHUB_GRAPHQL_URL = f"{GITHUB_API_BASE_URL}/graphql"
 GITHUB_API_VERSION = "2022-11-28"
 GITHUB_ACCEPT_HEADER = "application/vnd.github+json"
 
+STAGE_3_REMOTE_AUTH_HARD_DENY: bool = True
+CONTENTS_API_MAX_ENTRIES: int = 1000
+GIT_TREE_MAX_ENTRIES: int = 100000
+
 SHA40_PATTERN = re.compile(r"^[a-f0-9]{40}$")
+OPERATION_ID_PATTERN = re.compile(r"^op-[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
 LINK_NEXT_PATTERN = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 # Secret redaction patterns applied unconditionally to all error strings and diagnostics
@@ -62,8 +74,20 @@ PROTECTED_WRITE_PREFIXES: tuple[str, ...] = (
 )
 PROTECTED_WRITE_EXACT_FILES: frozenset[str] = frozenset({"AGENTS.md", "README.md", ".gitignore"})
 
-# Only repository permission levels that can write/maintain
+# Repository permission levels with write capability
 WRITE_CAPABLE_PERMISSIONS: frozenset[str] = frozenset({"admin", "maintain", "write"})
+
+CREATE_COMMIT_ON_BRANCH_MUTATION = """
+mutation CreateCommitOnBranch($input: CreateCommitOnBranchInput!) {
+  createCommitOnBranch(input: $input) {
+    commit {
+      oid
+      message
+      url
+    }
+  }
+}
+""".strip()
 
 
 def sanitize_secrets(text: str) -> str:
@@ -85,6 +109,11 @@ def compute_sha256(raw_bytes: bytes) -> str:
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
+def generate_operation_id() -> str:
+    """Generate a unique verifiable operation ID embedded in commit trailers."""
+    return f"op-{uuid.uuid4().hex[:16]}"
+
+
 # =====================================================================
 # Typed Error Hierarchy (all messages automatically secret-sanitized)
 # =====================================================================
@@ -99,7 +128,7 @@ class GitHubAdapterError(RuntimeError):
 
 
 class ScopeViolationError(GitHubAdapterError):
-    """Raised when repository, branch, or path scope policy is violated."""
+    """Raised when repository, branch, path, or pagination scope policy is violated."""
 
 
 class PathOutOfScopeError(ScopeViolationError):
@@ -139,7 +168,7 @@ class GitHubRateLimitError(GitHubAdapterError):
 
 
 class GitHubConflictError(GitHubAdapterError):
-    """Raised on HTTP 409/422 concurrency conflict, SHA mismatch, or duplicate write."""
+    """Raised on atomic expectedHeadOid mismatch, HTTP 409/422 conflict, or duplicate write."""
 
 
 class GitHubServerError(GitHubAdapterError):
@@ -151,15 +180,19 @@ class GitHubNetworkError(GitHubAdapterError):
 
 
 class GitHubTimeoutError(GitHubNetworkError):
-    """Raised when a request times out; write outcome must be queried, never blindly retried."""
+    """Raised when a request times out; write outcome is UNKNOWN and must NEVER be blindly retried."""
 
 
 class GitHubReadbackMismatchError(GitHubAdapterError):
-    """Raised when mandatory post-write read-back fails blob SHA or content SHA-256 match."""
+    """Raised when mandatory post-write read-back fails blob SHA, content SHA-256, or op-id match."""
+
+
+class GitHubIncompleteListingError(GitHubAdapterError):
+    """Raised when directory listing hits API truncation/entry limits and completeness cannot be guaranteed."""
 
 
 class GitHubUntrustedSourceError(PermissionError):
-    """Raised when untrusted local strings/enums/objects are passed as remote authorization."""
+    """Raised when untrusted local credentials or lowered signature standards are attempted."""
 
 
 # =====================================================================
@@ -264,7 +297,7 @@ class GitHubScopePolicy:
 
 
 # =====================================================================
-# Credential Providers & Injectable HTTP Transport
+# Credential Providers & Injectable HTTP Transports
 # =====================================================================
 
 
@@ -292,11 +325,45 @@ class EnvTokenProvider:
         return val.strip() if val and val.strip() else None
 
 
+@dataclass(frozen=True)
+class HttpResponse:
+    """Normalized HTTP response returned by an HttpTransport."""
+
+    status_code: int
+    headers: Mapping[str, str]
+    body: bytes
+
+    def header(self, name: str) -> str | None:
+        target = name.lower()
+        for k, v in self.headers.items():
+            if k.lower() == target:
+                return v
+        return None
+
+    def json(self) -> Any:
+        if not self.body:
+            return None
+        return json.loads(self.body.decode("utf-8"))
+
+
+class HttpTransport(Protocol):
+    """Minimal injectable HTTP transport interface for unit tests & live API calls."""
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes | None = None,
+        timeout: float = 15.0,
+    ) -> HttpResponse: ...
+
+
 class GhCliApiTransport:
     """Official GitHub CLI (`gh api`) transport that never exposes raw tokens to Python.
 
-    Auth is handled entirely inside the authorized `gh` CLI process; Python never reads,
-    stores, or logs any credential string.
+    Supports both REST endpoints (`/repos/...`) and GraphQL (`/graphql`).
+    Auth is handled entirely inside the authorized `gh` CLI process.
     """
 
     handles_auth_internally: bool = True
@@ -382,40 +449,6 @@ class GhCliApiTransport:
         raise GitHubNetworkError(f"gh api transport error (rc={proc.returncode}): {stderr_txt}")
 
 
-@dataclass(frozen=True)
-class HttpResponse:
-    """Normalized HTTP response returned by an HttpTransport."""
-
-    status_code: int
-    headers: Mapping[str, str]
-    body: bytes
-
-    def header(self, name: str) -> str | None:
-        target = name.lower()
-        for k, v in self.headers.items():
-            if k.lower() == target:
-                return v
-        return None
-
-    def json(self) -> Any:
-        if not self.body:
-            return None
-        return json.loads(self.body.decode("utf-8"))
-
-
-class HttpTransport(Protocol):
-    """Minimal injectable HTTP transport interface for unit tests & live REST calls."""
-
-    def request(
-        self,
-        method: str,
-        url: str,
-        headers: Mapping[str, str],
-        body: bytes | None = None,
-        timeout: float = 15.0,
-    ) -> HttpResponse: ...
-
-
 class UrllibHttpTransport:
     """Stdlib HTTPS transport honoring explicit proxy_url or environment proxies."""
 
@@ -462,7 +495,7 @@ class UrllibHttpTransport:
 
 
 # =====================================================================
-# Domain Records (Immutable, Explicit Provenance Boundaries)
+# Domain Records (Immutable, Explicit Provenance & Atomicity Metadata)
 # =====================================================================
 
 
@@ -517,6 +550,19 @@ class PaginatedTaskList:
     entries: tuple[TaskListEntry, ...]
     pages_fetched: int
     truncated: bool
+    completeness_verified: bool = True
+
+
+@dataclass(frozen=True)
+class CompleteDirectoryList:
+    """Verified complete directory listing via Git Trees API (fail-closed on truncated=True)."""
+
+    directory: str
+    commit_sha: str
+    tree_sha: str
+    entries: tuple[TaskListEntry, ...]
+    truncated: bool
+    completeness_verified: bool
 
 
 @dataclass(frozen=True)
@@ -528,48 +574,59 @@ class ControlledWriteResult:
     commit_sha: str
     blob_sha: str
     content_sha256: str
+    operation_id: str
+    atomic_expected_head_oid: bool
     readback_verified: bool
 
 
 @dataclass(frozen=True)
 class UnknownWriteReconciliation:
-    """Result of querying remote GitHub state after a timeout/network-unknown write."""
+    """Observation-only reconciliation after a timeout/network-unknown write.
+
+    P1-03 guarantees:
+    - Never assumes APPLIED solely from identical content (requires exact Operation-Id match
+      in commit message + parent chain + matching content SHA-256).
+    - Never assumes NOT_APPLIED solely from unchanged HEAD (request may still be in-flight ->
+      returns UNKNOWN_IN_FLIGHT_OR_UNAPPLIED).
+    - auto_retry_allowed is strictly False; automatic blind retries are forbidden.
+    """
 
     branch: str
     path: str
+    operation_id: str
     remote_branch_sha: str
-    outcome: str  # "APPLIED_VERIFIED" | "NOT_APPLIED" | "CONFLICT_DIVERGED"
+    outcome: str  # "APPLIED_VERIFIED_BY_OP_ID" | "UNKNOWN_IN_FLIGHT_OR_UNAPPLIED" | "CONFLICT_OTHER_ACTOR_SAME_CONTENT" | "UNKNOWN_OR_DIVERGED"
+    matched_commit_sha: str | None
     remote_blob_sha: str | None
     remote_content_sha256: str | None
+    auto_retry_allowed: bool = False
 
 
 @dataclass(frozen=True)
 class ProvenanceVerificationResult:
-    """GitHub identity & permission evidence record.
+    """GitHub identity & permission evidence record (Stage 3: evidence-only, default-deny).
 
-    remote_authorized is strictly default-denied (False) unless:
-    - GitHub API resolved an authenticated login for the commit (raw git strings ignored),
-    - collaborator permission API verified write/maintain/admin access on the repo,
-    - login is in caller's explicit trusted_logins allowlist,
-    - and (when require_signature=True) commit signature is verified by GitHub.
+    P0-02 guarantee: remote_authorized is hard-denied (False) in Stage 3 regardless of
+    account link or permission; unsigned commits are explicitly flagged as blockers.
     """
 
     commit_sha: str
     github_login: str | None
     repo_permission: str | None
     signature_verified: bool
+    signature_reason: str
     evidence_complete: bool
     remote_authorized: bool
     denial_reasons: tuple[str, ...] = field(default_factory=tuple)
 
 
 # =====================================================================
-# Controlled GitHub REST API Adapter
+# Controlled GitHub REST & GraphQL API Adapter
 # =====================================================================
 
 
 class GitHubAdapter:
-    """Scoped, auditable GitHub REST API (2022-11-28) communication adapter."""
+    """Scoped, atomic-capable, auditable GitHub API communication adapter."""
 
     def __init__(
         self,
@@ -596,7 +653,7 @@ class GitHubAdapter:
         headers = {
             "Accept": GITHUB_ACCEPT_HEADER,
             "X-GitHub-Api-Version": GITHUB_API_VERSION,
-            "User-Agent": "DouyinAIStudio-GitHubAdapter/DY-DEV-001-03",
+            "User-Agent": "DouyinAIStudio-GitHubAdapter/DY-DEV-001-03-R1",
         }
         if getattr(self._transport, "handles_auth_internally", False):
             return headers
@@ -612,6 +669,10 @@ class GitHubAdapter:
     def _repo_url(self, suffix: str) -> str:
         base = self.policy.api_base_url.rstrip("/")
         return f"{base}/repos/{self.policy.owner}/{self.policy.repo}{suffix}"
+
+    def _graphql_url(self) -> str:
+        base = self.policy.api_base_url.rstrip("/")
+        return f"{base}/graphql"
 
     def _parse_int_header(self, resp: HttpResponse, name: str) -> int | None:
         raw = resp.header(name)
@@ -704,7 +765,7 @@ class GitHubAdapter:
         return resp.json(), resp
 
     # -----------------------------------------------------------------
-    # Read APIs (scoped repository, branch, fixed-commit, paginated)
+    # Read APIs (scoped repository, branch, fixed-commit, Git Trees)
     # -----------------------------------------------------------------
 
     def get_ref(self, branch: str) -> GitRefInfo:
@@ -796,6 +857,115 @@ class GitHubAdapter:
             content_sha256=compute_sha256(raw_bytes),
         )
 
+    def _get_tree_strict(self, tree_sha: str, *, context: str) -> list[Mapping[str, Any]]:
+        """Fetch a single non-recursive Git tree and fail-closed on truncated/missing flag."""
+        if not SHA40_PATTERN.fullmatch(tree_sha):
+            raise GitHubAdapterError(f"Invalid tree SHA: '{tree_sha}'.")
+        data, _ = self._request_json(
+            "GET",
+            self._repo_url(f"/git/trees/{tree_sha}"),
+            context=context,
+        )
+        if not isinstance(data, Mapping) or not isinstance(data.get("tree"), list):
+            raise GitHubAdapterError(f"Malformed Git Trees response ({context}).")
+        truncated = data.get("truncated")
+        if type(truncated) is not bool:
+            raise GitHubIncompleteListingError(
+                f"Git Trees response missing boolean 'truncated' completeness flag ({context})."
+            )
+        if truncated:
+            raise GitHubIncompleteListingError(
+                f"Git Trees listing truncated=True ({context}); refusing incomplete task list."
+            )
+        entries = data["tree"]
+        if len(entries) >= GIT_TREE_MAX_ENTRIES:
+            raise GitHubIncompleteListingError(
+                f"Git Trees entry count {len(entries)} reached API ceiling ({GIT_TREE_MAX_ENTRIES}); "
+                "completeness cannot be guaranteed."
+            )
+        return entries
+
+    def list_directory_complete(self, directory: str, *, ref: str) -> CompleteDirectoryList:
+        """Verifiably complete directory listing via Git Trees API pinned to a single commit SHA.
+
+        P1-04 guarantee: bypasses the 1,000-entry Contents API cap by walking non-recursive
+        Git subtrees from the pinned commit's root tree, and fails closed (`GitHubIncompleteListingError`)
+        whenever `truncated=True` or any completeness guarantee cannot be verified.
+        """
+        checked_ref = self.policy.assert_read_ref(ref)
+        checked_dir = self.policy.assert_read_path(directory.rstrip("/"))
+
+        commit_sha = (
+            checked_ref if SHA40_PATTERN.fullmatch(checked_ref) else self.get_ref(checked_ref).commit_sha
+        )
+        commit = self.get_commit(commit_sha)
+        cur_tree_sha = commit.tree_sha
+
+        for seg in checked_dir.split("/"):
+            tree_items = self._get_tree_strict(cur_tree_sha, context=f"tree_walk:{seg}")
+            next_sha: str | None = None
+            for item in tree_items:
+                if item.get("path") == seg and item.get("type") == "tree":
+                    next_sha = str(item.get("sha", ""))
+                    break
+            if next_sha is None:
+                raise GitHubNotFoundError(
+                    f"Directory segment '{seg}' not found in tree for '{checked_dir}'@{commit_sha[:8]}.",
+                    status_code=404,
+                )
+            cur_tree_sha = next_sha
+
+        final_items = self._get_tree_strict(cur_tree_sha, context=f"tree_dir:{checked_dir}")
+        entries: list[TaskListEntry] = []
+        for item in final_items:
+            name = str(item.get("path", ""))
+            raw_type = str(item.get("type", "blob"))
+            entry_type = "file" if raw_type == "blob" else ("dir" if raw_type == "tree" else raw_type)
+            entries.append(
+                TaskListEntry(
+                    name=name,
+                    path=f"{checked_dir}/{name}",
+                    blob_sha=str(item.get("sha", "")),
+                    entry_type=entry_type,
+                    size=int(item.get("size", 0) or 0),
+                )
+            )
+
+        return CompleteDirectoryList(
+            directory=checked_dir,
+            commit_sha=commit_sha,
+            tree_sha=cur_tree_sha,
+            entries=tuple(entries),
+            truncated=False,
+            completeness_verified=True,
+        )
+
+    def _validate_pagination_next_url(
+        self,
+        next_url: str,
+        *,
+        expected_endpoint_path: str,
+        expected_ref: str,
+    ) -> None:
+        """P1-04 strict Link rel='next' validator: enforces exact host, directory endpoint, and fixed ref."""
+        expected_base = urllib.parse.urlparse(self.policy.api_base_url)
+        parsed = urllib.parse.urlparse(next_url)
+        if parsed.scheme != expected_base.scheme or parsed.netloc != expected_base.netloc:
+            raise ScopeViolationError(
+                "Pagination Link URL escaped scoped API scheme/host boundary."
+            )
+        if parsed.path != expected_endpoint_path:
+            raise ScopeViolationError(
+                f"Pagination Link URL switched endpoint/directory: expected '{expected_endpoint_path}', "
+                f"got '{parsed.path}'."
+            )
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        if qs.get("ref") != [expected_ref]:
+            raise ScopeViolationError(
+                f"Pagination Link URL switched or dropped fixed ref: expected '{expected_ref}', "
+                f"got '{qs.get('ref')}'."
+            )
+
     def list_tasks_paginated(
         self,
         directory: str,
@@ -804,10 +974,14 @@ class GitHubAdapter:
         per_page: int = 30,
         max_pages: int = 20,
     ) -> PaginatedTaskList:
-        """List files under an allowed directory following official Link rel='next' pagination.
+        """List files under an allowed directory with strict Link validation & completeness rejection.
 
-        Validates that every Link next URL remains strictly inside the scoped repository API prefix
-        to prevent cross-host or cross-repo pagination hijacking.
+        P1-04 guarantees:
+        - Strictly validates every `Link rel='next'` URL matches exact host, directory endpoint,
+          and fixed `ref` (blocking cross-directory or cross-version pagination switches).
+        - Fail-closed completeness check: raises `GitHubIncompleteListingError` if entries reach
+          the Contents API 1,000-item ceiling or if `max_pages` is exhausted while `rel="next"`
+          remains (use `list_directory_complete()` backed by Git Trees API for large directories).
         """
         checked_ref = self.policy.assert_read_ref(ref)
         checked_dir = self.policy.assert_read_path(directory.rstrip("/"))
@@ -818,7 +992,9 @@ class GitHubAdapter:
 
         quoted_dir = urllib.parse.quote(checked_dir, safe="/")
         quoted_ref = urllib.parse.quote(checked_ref, safe="")
-        allowed_prefix = self._repo_url("/")
+        expected_endpoint_path = (
+            f"/repos/{self.policy.owner}/{self.policy.repo}/contents/{quoted_dir}"
+        )
         next_url: str | None = (
             self._repo_url(
                 f"/contents/{quoted_dir}?ref={quoted_ref}&per_page={per_page}&page=1"
@@ -827,17 +1003,19 @@ class GitHubAdapter:
 
         entries: list[TaskListEntry] = []
         pages_fetched = 0
-        truncated = False
         seen_urls: set[str] = set()
 
         while next_url is not None:
             if pages_fetched >= max_pages:
-                truncated = True
-                break
-            if not next_url.startswith(allowed_prefix):
-                raise ScopeViolationError(
-                    "Pagination Link URL escaped scoped repository API boundary."
+                raise GitHubIncompleteListingError(
+                    f"Pagination exceeded max_pages={max_pages} with remaining next page for "
+                    f"'{checked_dir}'; refusing incomplete task list."
                 )
+            self._validate_pagination_next_url(
+                next_url,
+                expected_endpoint_path=expected_endpoint_path,
+                expected_ref=checked_ref,
+            )
             if next_url in seen_urls:
                 raise GitHubAdapterError("Pagination loop detected in Link header.")
             seen_urls.add(next_url)
@@ -863,6 +1041,13 @@ class GitHubAdapter:
                     )
                 )
 
+            if len(entries) >= CONTENTS_API_MAX_ENTRIES:
+                raise GitHubIncompleteListingError(
+                    f"Contents API listing for '{checked_dir}' reached {len(entries)} entries "
+                    f"(limit {CONTENTS_API_MAX_ENTRIES}); completeness not guaranteed — use "
+                    "list_directory_complete() via Git Trees API."
+                )
+
             link_hdr = resp.header("Link")
             if link_hdr:
                 m = LINK_NEXT_PATTERN.search(link_hdr)
@@ -875,11 +1060,12 @@ class GitHubAdapter:
             ref=checked_ref,
             entries=tuple(entries),
             pages_fetched=pages_fetched,
-            truncated=truncated,
+            truncated=False,
+            completeness_verified=True,
         )
 
     # -----------------------------------------------------------------
-    # Controlled Write Interface (Isolated Test Branch Only + Read-Back)
+    # P0-01: Atomic Controlled Write via GraphQL `createCommitOnBranch`
     # -----------------------------------------------------------------
 
     def controlled_write_file(
@@ -891,16 +1077,17 @@ class GitHubAdapter:
         commit_message: str,
         expected_branch_sha: str,
         expected_file_sha: str | None,
+        operation_id: str | None = None,
     ) -> ControlledWriteResult:
-        """Perform an optimistic-concurrency, read-back-verified write to an isolated test branch.
+        """Perform an atomic server-side CAS write on an isolated test branch via GraphQL.
 
-        Guards:
-        1. Branch must be in allowed_write_branches (main/master permanently forbidden).
-        2. Path must be under allowed_write_prefixes (formal dirs permanently forbidden).
-        3. Remote branch HEAD must exactly match expected_branch_sha (stale version -> Conflict).
-        4. Expected file SHA verified against remote (create fails if exists; update fails if stale).
-        5. Duplicate write requests with identical idempotency tuple rejected without blind retry.
-        6. Post-write read-back at the returned commit SHA verifies blob SHA and content SHA-256.
+        P0-01 guarantees:
+        - Uses GitHub GraphQL `createCommitOnBranch` passing `expectedHeadOid=expected_branch_sha`,
+          closing the GET-HEAD -> PUT-contents race window even when concurrent commits modify
+          unrelated files on the same branch.
+        - Embeds `Operation-Id: <operation_id>` in the commit body for P1-03 audit/reconciliation.
+        - Enforces mandatory post-write read-back verifying commit message Operation-Id, blob SHA,
+          and content SHA-256 at the returned commit SHA.
         """
         checked_branch, checked_path = self.policy.assert_write_target(branch, path)
         if not SHA40_PATTERN.fullmatch(expected_branch_sha):
@@ -910,6 +1097,10 @@ class GitHubAdapter:
         if not commit_message or not commit_message.strip():
             raise ValueError("commit_message must be non-empty.")
 
+        op_id = operation_id or generate_operation_id()
+        if not OPERATION_ID_PATTERN.fullmatch(op_id):
+            raise ValueError(f"Invalid operation_id format: '{op_id}'.")
+
         content_sha256 = compute_sha256(content_bytes)
         write_key = (checked_branch, checked_path, expected_branch_sha, content_sha256)
         if write_key in self._submitted_write_keys:
@@ -917,7 +1108,7 @@ class GitHubAdapter:
                 "Duplicate write request blocked; query remote state instead of blind retry."
             )
 
-        # Pre-flight branch head check (reject stale branch version)
+        # Pre-flight branch head check (fast-fail before mutation)
         current_ref = self.get_ref(checked_branch)
         if current_ref.commit_sha != expected_branch_sha:
             raise GitHubConflictError(
@@ -946,38 +1137,92 @@ class GitHubAdapter:
         # Record submission key before network call to prevent blind duplicate retries
         self._submitted_write_keys.add(write_key)
 
-        payload: dict[str, Any] = {
-            "message": commit_message.strip(),
-            "content": base64.b64encode(content_bytes).decode("ascii"),
-            "branch": checked_branch,
+        gql_body = {
+            "query": CREATE_COMMIT_ON_BRANCH_MUTATION,
+            "variables": {
+                "input": {
+                    "branch": {
+                        "repositoryNameWithOwner": f"{self.policy.owner}/{self.policy.repo}",
+                        "branchName": checked_branch,
+                    },
+                    "expectedHeadOid": expected_branch_sha,
+                    "message": {
+                        "headline": commit_message.strip(),
+                        "body": f"Operation-Id: {op_id}",
+                    },
+                    "fileChanges": {
+                        "additions": [
+                            {
+                                "path": checked_path,
+                                "contents": base64.b64encode(content_bytes).decode("ascii"),
+                            }
+                        ]
+                    },
+                }
+            },
         }
-        if expected_file_sha is not None:
-            payload["sha"] = expected_file_sha
 
-        quoted_path = urllib.parse.quote(checked_path, safe="/")
-        data, _ = self._request_json(
-            "PUT",
-            self._repo_url(f"/contents/{quoted_path}"),
-            context=f"write:{checked_branch}:{checked_path}",
+        gql_resp, _ = self._request_json(
+            "POST",
+            self._graphql_url(),
+            context=f"graphql_atomic_write:{checked_branch}:{checked_path}",
             require_auth=True,
-            json_body=payload,
+            json_body=gql_body,
         )
 
-        new_commit_sha = str((data.get("commit") or {}).get("sha", ""))
-        new_blob_sha = str((data.get("content") or {}).get("sha", ""))
-        if not SHA40_PATTERN.fullmatch(new_commit_sha) or not SHA40_PATTERN.fullmatch(new_blob_sha):
+        # Parse GraphQL application-level errors (GitHub returns HTTP 200 with "errors" array!)
+        if isinstance(gql_resp, Mapping) and gql_resp.get("errors"):
+            err_list = gql_resp["errors"]
+            messages = "; ".join(
+                str(e.get("message", e)) if isinstance(e, Mapping) else str(e)
+                for e in err_list
+            )
+            err_types = {
+                str(e.get("type", "")).upper()
+                for e in err_list
+                if isinstance(e, Mapping)
+            }
+            low = messages.lower()
+            if (
+                "STALE_DATA" in err_types
+                or "expected branch to point" in low
+                or "expectedheadoid" in low
+                or "out of date" in low
+                or "not match" in low
+                or "conflict" in low
+            ):
+                raise GitHubConflictError(
+                    f"Atomic expectedHeadOid conflict on '{checked_branch}': {messages}",
+                    status_code=409,
+                )
+            if "forbidden" in low or "permission" in low or "not accessible" in low:
+                raise GitHubPermissionError(
+                    f"GraphQL createCommitOnBranch permission denied: {messages}",
+                    status_code=403,
+                )
+            raise GitHubAdapterError(f"GraphQL createCommitOnBranch failed: {messages}")
+
+        commit_node = (
+            ((gql_resp or {}).get("data") or {})
+            .get("createCommitOnBranch", {})
+            .get("commit", {})
+        )
+        new_commit_sha = str(commit_node.get("oid", ""))
+        if not SHA40_PATTERN.fullmatch(new_commit_sha):
             raise GitHubReadbackMismatchError(
-                "Write response missing valid commit SHA or content blob SHA."
+                "GraphQL createCommitOnBranch response missing valid commit OID."
             )
 
-        # Mandatory post-write read-back at the exact returned commit SHA
+        # Mandatory post-write read-back at the exact returned commit SHA (file + commit Operation-Id)
         readback = self.get_file(checked_path, ref=new_commit_sha)
+        readback_commit = self.get_commit(new_commit_sha)
         expected_blob = compute_git_blob_sha(content_bytes)
+        op_trailer = f"Operation-Id: {op_id}"
         if (
-            readback.blob_sha != new_blob_sha
-            or readback.blob_sha != expected_blob
+            readback.blob_sha != expected_blob
             or readback.content_sha256 != content_sha256
             or readback.content_bytes != content_bytes
+            or op_trailer not in readback_commit.message
         ):
             raise GitHubReadbackMismatchError(
                 f"Post-write read-back verification failed for '{checked_path}'@{new_commit_sha}."
@@ -989,8 +1234,10 @@ class GitHubAdapter:
             previous_branch_sha=expected_branch_sha,
             previous_file_sha=expected_file_sha,
             commit_sha=new_commit_sha,
-            blob_sha=new_blob_sha,
+            blob_sha=readback.blob_sha,
             content_sha256=content_sha256,
+            operation_id=op_id,
+            atomic_expected_head_oid=True,
             readback_verified=True,
         )
 
@@ -1001,12 +1248,20 @@ class GitHubAdapter:
         path: str,
         expected_branch_sha: str,
         expected_content_sha256: str,
+        operation_id: str,
     ) -> UnknownWriteReconciliation:
-        """Query-first reconciliation after a timeout/network error during write.
+        """P1-03 observation-only reconciliation after a timeout/network-unknown write.
 
-        Never retries blindly; inspects remote branch HEAD and file SHA-256 to classify outcome.
+        - Never claims APPLIED merely from matching file content (requires verifiable
+          `Operation-Id: <operation_id>` trailer + expected parent SHA + matching SHA-256).
+        - Never claims NOT_APPLIED merely from unchanged branch HEAD (request may still be
+          in-flight -> returns `UNKNOWN_IN_FLIGHT_OR_UNAPPLIED`).
+        - Always sets `auto_retry_allowed=False` to prohibit blind retries.
         """
         checked_branch, checked_path = self.policy.assert_write_target(branch, path)
+        if not OPERATION_ID_PATTERN.fullmatch(operation_id):
+            raise ValueError(f"Invalid operation_id format: '{operation_id}'.")
+
         remote_ref = self.get_ref(checked_branch)
         try:
             remote_file = self.get_file(checked_path, ref=remote_ref.commit_sha)
@@ -1017,23 +1272,66 @@ class GitHubAdapter:
             r_sha256 = None
 
         if remote_ref.commit_sha == expected_branch_sha:
-            outcome = "NOT_APPLIED"
-        elif r_sha256 == expected_content_sha256:
-            outcome = "APPLIED_VERIFIED"
-        else:
-            outcome = "CONFLICT_DIVERGED"
+            # HEAD has not changed yet — CANNOT rule out an in-flight request!
+            return UnknownWriteReconciliation(
+                branch=checked_branch,
+                path=checked_path,
+                operation_id=operation_id,
+                remote_branch_sha=remote_ref.commit_sha,
+                outcome="UNKNOWN_IN_FLIGHT_OR_UNAPPLIED",
+                matched_commit_sha=None,
+                remote_blob_sha=r_blob,
+                remote_content_sha256=r_sha256,
+                auto_retry_allowed=False,
+            )
+
+        remote_commit = self.get_commit(remote_ref.commit_sha)
+        op_marker = f"Operation-Id: {operation_id}"
+        op_matched = (
+            op_marker in remote_commit.message
+            and expected_branch_sha in remote_commit.parent_shas
+            and r_sha256 == expected_content_sha256
+        )
+        if op_matched:
+            return UnknownWriteReconciliation(
+                branch=checked_branch,
+                path=checked_path,
+                operation_id=operation_id,
+                remote_branch_sha=remote_ref.commit_sha,
+                outcome="APPLIED_VERIFIED_BY_OP_ID",
+                matched_commit_sha=remote_ref.commit_sha,
+                remote_blob_sha=r_blob,
+                remote_content_sha256=r_sha256,
+                auto_retry_allowed=False,
+            )
+
+        if r_sha256 == expected_content_sha256:
+            return UnknownWriteReconciliation(
+                branch=checked_branch,
+                path=checked_path,
+                operation_id=operation_id,
+                remote_branch_sha=remote_ref.commit_sha,
+                outcome="CONFLICT_OTHER_ACTOR_SAME_CONTENT",
+                matched_commit_sha=None,
+                remote_blob_sha=r_blob,
+                remote_content_sha256=r_sha256,
+                auto_retry_allowed=False,
+            )
 
         return UnknownWriteReconciliation(
             branch=checked_branch,
             path=checked_path,
+            operation_id=operation_id,
             remote_branch_sha=remote_ref.commit_sha,
-            outcome=outcome,
+            outcome="UNKNOWN_OR_DIVERGED",
+            matched_commit_sha=None,
             remote_blob_sha=r_blob,
             remote_content_sha256=r_sha256,
+            auto_retry_allowed=False,
         )
 
     # -----------------------------------------------------------------
-    # Trusted Source / Provenance Verification Boundary (Default-Deny)
+    # P0-02: Provenance Evidence Boundary (Stage 3 Hard-Deny Authorization)
     # -----------------------------------------------------------------
 
     @staticmethod
@@ -1052,25 +1350,34 @@ class GitHubAdapter:
         trusted_logins: Sequence[str],
         require_signature: bool = True,
     ) -> ProvenanceVerificationResult:
-        """Verify commit provenance strictly from GitHub API identity & collaborator permission.
+        """Collect verifiable GitHub provenance evidence with Stage 3 default-deny authorization.
 
-        - Ignores raw git commit author name/email strings completely.
-        - Queries GitHub-resolved login and repository collaborator permission API.
-        - Defaults to remote_authorized=False whenever any evidence is missing or unverified.
+        P0-02 guarantees:
+        - Attempting to lower or disable signature verification (`require_signature=False`) is
+          strictly rejected with `GitHubUntrustedSourceError`.
+        - Raw git commit author/email strings are ignored; GitHub-linked author login is treated
+          as evidence ONLY (never equivalent to cryptographic signer or task publisher authority).
+        - `remote_authorized` is permanently `False` in Stage 3 (`STAGE_3_REMOTE_AUTH_HARD_DENY`).
         """
+        if require_signature is not True:
+            raise GitHubUntrustedSourceError(
+                "Disabling or bypassing commit signature verification (require_signature=False) "
+                "is strictly forbidden; security standards cannot be lowered to authorize unsigned commits."
+            )
+
         denial_reasons: list[str] = []
         commit = self.get_commit(commit_sha)
 
-        # Only GitHub-resolved account login is considered (NEVER untrusted git author strings)
         login = commit.github_author_login or commit.github_committer_login
         if not login:
             denial_reasons.append(
                 "No GitHub-resolved account login on commit (raw git author strings are untrusted)."
             )
 
-        if require_signature and not commit.signature_verified:
+        if not commit.signature_verified:
             denial_reasons.append(
-                f"Commit signature not verified by GitHub (reason={commit.signature_reason})."
+                f"Commit signature not verified by GitHub (reason={commit.signature_reason}); "
+                "unsigned commits cannot be authorized."
             )
 
         trusted_set = frozenset(u.strip() for u in trusted_logins if isinstance(u, str) and u.strip())
@@ -1101,15 +1408,20 @@ class GitHubAdapter:
                 f"Insufficient repository permission '{repo_permission}'; requires write/maintain/admin."
             )
 
-        evidence_complete = bool(login is not None and repo_permission is not None)
-        remote_authorized = bool(evidence_complete and len(denial_reasons) == 0)
+        if STAGE_3_REMOTE_AUTH_HARD_DENY:
+            denial_reasons.append(
+                "Stage 3 outputs provenance evidence only; remote execution/review authorization "
+                "remains default-denied until formal identity binding is authorized in a later stage."
+            )
 
+        evidence_complete = bool(login is not None and repo_permission is not None)
         return ProvenanceVerificationResult(
             commit_sha=commit.commit_sha,
             github_login=login,
             repo_permission=repo_permission,
             signature_verified=commit.signature_verified,
+            signature_reason=commit.signature_reason,
             evidence_complete=evidence_complete,
-            remote_authorized=remote_authorized,
+            remote_authorized=False,
             denial_reasons=tuple(denial_reasons),
         )
