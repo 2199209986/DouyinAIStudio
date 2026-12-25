@@ -1,0 +1,24 @@
+{
+  "_comment": "TEMPLATE ONLY (Stage 7 DY-DEV-001-07). Not installed into ~/.gemini/config/sidecars/. Native Antigravity local scheduled sidecars ALWAYS start DISABLED and require explicit human opt-in and permission review in the Antigravity App Automations dashboard.",
+  "builtin": "schedule",
+  "args": [
+    "CRON_TZ=Asia/Shanghai 15 * * * *",
+    "agentapi",
+    "new-conversation",
+    "--model=flash_lite",
+    "--",
+    "Read-only check of 2199209986/DouyinAIStudio branch test/dy-auto-001-03-probe directory 11_Tests/sandbox_probes/dy_dev_001_07_autodev/tasks/. If a new schema-valid simulated task JSON exists and has no matching deliverable, execute the isolated Stage 7 probe to produce a harmless delivery markdown on test/dy-auto-001-03-probe and mark the isolated probe PR Ready for Review. Never touch main, never merge PRs, never execute formal tasks, and never publish."
+  ],
+  "restart_policy": "always",
+  "display_name": "DY-DEV-001-07 Isolated Probe Check (Template)",
+  "description": "Hourly read-only check of the isolated Stage 7 synthetic task directory on branch test/dy-auto-001-03-probe. Starts DISABLED until explicitly reviewed and enabled by the Project Owner.",
+  "agent_permissions": {
+    "access_grants": [
+      "command(gh api)",
+      "command(gh pr list)",
+      "command(gh pr view)",
+      "command(gh pr create)",
+      "command(gh pr ready)"
+    ]
+  }
+}
