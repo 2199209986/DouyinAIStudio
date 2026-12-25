@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "stage": "DY-DEV-001-02",
+  "safety_switches": {
+    "production_enabled": false,
+    "review_enabled": false,
+    "publishing_enabled": false,
+    "analytics_enabled": false
+  },
+  "protocol_paths": {
+    "protocols_dir": "00_Project_Management/Protocols"
+  },
+  "notes": [
+    "All four automation safety switches MUST default to false.",
+    "Real Douyin publishing is strictly disabled in DY-DEV-001-02."
+  ]
+}

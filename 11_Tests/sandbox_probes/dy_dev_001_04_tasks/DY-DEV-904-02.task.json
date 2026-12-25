@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "task_kind": "engineering",
+  "task_id": "DY-DEV-904-02",
+  "parent_task_id": "DY-DEV-001",
+  "revision": 1,
+  "title": "DY-DEV-001-04 isolated concurrent race fixture (post-CAS-fix)",
+  "objective": "Verify real concurrent two-executor atomic CAS claiming without overwrite.",
+  "priority": "P0",
+  "status": "PENDING",
+  "created_at": "2026-12-25T03:38:00Z",
+  "scope": [
+    "11_Tests/sandbox_probes/dy_dev_001_04_claims/"
+  ],
+  "acceptance": [
+    "Exactly one executor wins atomic CAS; loser re-reads without overwriting."
+  ],
+  "dependencies": [
+    "DY-DEV-001-03-R1"
+  ],
+  "stop_gate": "STOP_AFTER_ISOLATED_CLAIM_PROTOTYPE",
+  "disallowed_actions": [
+    "formal_auto_claim",
+    "formal_execution",
+    "douyin_publish"
+  ]
+}

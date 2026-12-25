@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0",
+  "namespace": "simulated",
+  "event_id": "ev-dy-dev-001-06-probe01",
+  "task_id": "DY-DEV-906-01",
+  "revision": 1,
+  "summary": "DY-DEV-001-06 harmless synthetic delivery event for Codex CLI ChatGPT-login feasibility probe."
+}

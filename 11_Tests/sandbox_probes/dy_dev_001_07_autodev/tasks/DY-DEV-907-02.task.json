@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "task_kind": "engineering",
+  "task_id": "DY-DEV-907-02",
+  "parent_task_id": "DY-DEV-001",
+  "revision": 1,
+  "title": "Stage 7-R1 unattended scheduled native automation probe DY-DEV-907-02 rev1",
+  "objective": "Verify genuine unattended Antigravity native scheduled automation (AG-AUTO-001) discovery, fixed-SHA read, harmless delivery commit, and PR linkage without Run Now or manual execution.",
+  "priority": "P0",
+  "status": "PENDING",
+  "created_at": "2026-12-25T06:26:16Z",
+  "scope": [
+    "11_Tests/sandbox_probes/dy_dev_001_07_autodev/deliverables/"
+  ],
+  "acceptance": [
+    "Discovered and delivered exclusively by genuine scheduled cron tick of AG-AUTO-001 (CRON_TZ=Asia/Shanghai */30 * * * *).",
+    "Harmless markdown deliverable committed to test/dy-auto-001-03-probe via GraphQL expectedHeadOid CAS with Operation-Id.",
+    "PR #1 remains OPEN, Ready for Review, and NOT merged; main untouched."
+  ],
+  "dependencies": [
+    "DY-DEV-001-07"
+  ],
+  "stop_gate": "STOP_AFTER_ISOLATED_STAGE7_R1_SCHEDULED_PROBE",
+  "disallowed_actions": [
+    "run_now_substitution",
+    "write_main",
+    "merge_pr",
+    "formal_auto_execute",
+    "douyin_publish"
+  ]
+}

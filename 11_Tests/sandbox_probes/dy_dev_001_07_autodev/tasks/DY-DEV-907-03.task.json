@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "task_kind": "engineering",
+  "task_id": "DY-DEV-907-03",
+  "parent_task_id": "DY-DEV-001",
+  "revision": 1,
+  "title": "GPT：收到了吗？",
+  "objective": "收到了吗？请 Antigravity 通过 AG-AUTO-001 原生定时发现本任务，在隔离交付文档中明确回复“收到了”，绑定任务编号和版本。",
+  "priority": "P0",
+  "status": "PENDING",
+  "created_at": "2026-12-25T09:00:00Z",
+  "scope": [
+    "11_Tests/sandbox_probes/dy_dev_001_07_autodev/deliverables/"
+  ],
+  "acceptance": [
+    "回复正文必须包含：收到了",
+    "仅原生定时触发，禁止人工代跑；固定 SHA、Operation-Id、CAS 提交，PR #1 保持开放非草稿且不合并。",
+    "GPT 必须独立回读回复并核实版本。"
+  ],
+  "dependencies": [
+    "DY-DEV-001-07"
+  ],
+  "stop_gate": "STOP_AFTER_ISOLATED_HANDSHAKE",
+  "disallowed_actions": [
+    "run_now_substitution",
+    "write_main",
+    "merge_pr",
+    "formal_auto_execute",
+    "douyin_publish"
+  ]
+}

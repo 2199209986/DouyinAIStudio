@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "task_kind": "engineering",
+  "task_id": "DY-DEV-907-01",
+  "parent_task_id": "DY-DEV-001",
+  "revision": 1,
+  "title": "Stage 7 isolated synthetic auto-dev probe task DY-DEV-907-01 rev1",
+  "objective": "Verify isolated fixed-SHA discovery, harmless deliverable commit, and Draft->Ready PR transition without merging or formal execution.",
+  "priority": "P0",
+  "status": "PENDING",
+  "created_at": "2026-12-25T06:14:44Z",
+  "scope": [
+    "11_Tests/sandbox_probes/dy_dev_001_07_autodev/deliverables/"
+  ],
+  "acceptance": [
+    "Harmless markdown deliverable committed to test/dy-auto-001-03-probe via GraphQL expectedHeadOid CAS.",
+    "Isolated Draft PR transitioned to Ready for Review and NOT merged."
+  ],
+  "dependencies": [
+    "DY-DEV-001-06"
+  ],
+  "stop_gate": "STOP_AFTER_ISOLATED_STAGE7_PROBE",
+  "disallowed_actions": [
+    "write_main",
+    "merge_pr",
+    "formal_auto_execute",
+    "douyin_publish"
+  ]
+}

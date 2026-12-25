@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "task_kind": "engineering",
+  "task_id": "DY-DEV-904-02",
+  "parent_task_id": "DY-DEV-001",
+  "revision": 2,
+  "title": "DY-DEV-001-05-R1 superseding revision 2 fixture",
+  "objective": "Verify obsolete rev 1 write rejection and controlled release.",
+  "priority": "P0",
+  "status": "PENDING",
+  "created_at": "2026-12-25T06:06:00Z",
+  "scope": [
+    "11_Tests/sandbox_probes/dy_dev_001_05_artifacts/"
+  ],
+  "acceptance": [
+    "Old rev 1 write blocked; controlled release records rev 2."
+  ],
+  "dependencies": [
+    "DY-DEV-001-05"
+  ],
+  "stop_gate": "STOP_AFTER_ISOLATED_LEASE_PROTOTYPE",
+  "disallowed_actions": [
+    "formal_auto_claim",
+    "douyin_publish"
+  ]
+}

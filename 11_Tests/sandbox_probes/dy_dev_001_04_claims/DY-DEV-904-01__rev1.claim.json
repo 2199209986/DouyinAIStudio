@@ -1,0 +1,18 @@
+{
+  "claim_key": "DY-DEV-904-01@r1",
+  "claim_status": "CLAIMED_ISOLATED_PROTOTYPE",
+  "claimed_at": "2026-12-25T03:35:14Z",
+  "executor_id": "executor-alpha-live",
+  "formal_execution_authorized": false,
+  "namespace": "simulated",
+  "operation_id": "op-dy-dev-001-04-race-alpha01",
+  "repo": "2199209986/DouyinAIStudio",
+  "revision": 1,
+  "schema_version": "1.0",
+  "task_blob_sha": "94d789ca9dbccf97b8350d3122bb62bf1b87a36f",
+  "task_commit_sha": "193bbcf03b05cfb36290991bcdaa71e18334933b",
+  "task_content_sha256": "321a093874b56a6eb9080b3ac2d61abd20d2bf9887d09ac4aab6402a83a2ac23",
+  "task_id": "DY-DEV-904-01",
+  "task_kind": "engineering",
+  "task_path": "11_Tests/sandbox_probes/dy_dev_001_04_tasks/DY-DEV-904-01.task.json"
+}
