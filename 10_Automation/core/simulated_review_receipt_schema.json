@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Simulated Isolated Review Receipt (DY-DEV-001-06 V1.0)",
+  "description": "Strict Draft 2020-12 schema for Stage 6 isolated simulated review receipts. NEVER grants formal execution or publishing authority.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "namespace": {
+      "const": "simulated"
+    },
+    "event_id": {
+      "type": "string",
+      "pattern": "^ev-[A-Za-z0-9][A-Za-z0-9._-]{7,63}$"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^(DY-(DEV|INIT|INFRA|OPS|TECH)-[0-9]{3}(-[0-9]{2})?|DY-WORK-[0-9]{4,})$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "delivery_commit_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "delivery_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "delivery_blob_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "delivery_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "reviewer_backend": {
+      "type": "string",
+      "minLength": 1
+    },
+    "decision": {
+      "enum": [
+        "PASS",
+        "REVISE",
+        "REJECT",
+        "BLOCKED"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "reviewed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "operation_id": {
+      "type": "string",
+      "pattern": "^op-[A-Za-z0-9][A-Za-z0-9._-]{7,63}$"
+    },
+    "formal_execution_authorized": {
+      "const": false
+    },
+    "formal_publish_authorized": {
+      "const": false
+    }
+  },
+  "required": [
+    "schema_version",
+    "namespace",
+    "event_id",
+    "repo",
+    "task_id",
+    "revision",
+    "delivery_commit_sha",
+    "delivery_path",
+    "delivery_blob_sha",
+    "delivery_sha256",
+    "reviewer_backend",
+    "decision",
+    "summary",
+    "findings",
+    "reviewed_at",
+    "operation_id",
+    "formal_execution_authorized",
+    "formal_publish_authorized"
+  ],
+  "additionalProperties": false
+}
