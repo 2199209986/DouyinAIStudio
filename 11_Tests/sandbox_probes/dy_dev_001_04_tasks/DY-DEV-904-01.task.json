@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "task_kind": "engineering",
+  "task_id": "DY-DEV-904-01",
+  "parent_task_id": "DY-DEV-001",
+  "revision": 1,
+  "title": "DY-DEV-001-04 isolated harmless claim race fixture",
+  "objective": "Harmless simulated task for Stage 4 isolated atomic CAS claiming verification.",
+  "priority": "P0",
+  "status": "PENDING",
+  "created_at": "2026-12-25T03:30:00Z",
+  "scope": [
+    "11_Tests/sandbox_probes/dy_dev_001_04_claims/"
+  ],
+  "acceptance": [
+    "Only one executor wins atomic CAS claim; zero execution triggered."
+  ],
+  "dependencies": [
+    "DY-DEV-001-03-R1"
+  ],
+  "stop_gate": "STOP_AFTER_ISOLATED_CLAIM_PROTOTYPE",
+  "disallowed_actions": [
+    "formal_auto_claim",
+    "formal_execution",
+    "douyin_publish"
+  ]
+}
