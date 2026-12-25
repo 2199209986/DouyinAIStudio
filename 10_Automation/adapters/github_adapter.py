@@ -1357,11 +1357,16 @@ class GitHubAdapter:
         expected_branch_sha: str,
         expected_content_sha256: str,
         operation_id: str,
+        max_ancestor_depth: int = 20,
     ) -> UnknownWriteReconciliation:
-        """P1-03 observation-only reconciliation after a timeout/network-unknown write.
+        """P1-03 & DY-DEV-001-05-R1 P1-04 observation-only reconciliation after unknown write.
 
-        - Never claims APPLIED merely from matching file content (requires verifiable
-          `Operation-Id: <operation_id>` trailer + expected parent SHA + matching SHA-256).
+        - Never claims APPLIED merely from matching file content (requires exact standalone-line
+          `Operation-Id: <operation_id>` + expected parent SHA + matching SHA-256 at the exact
+          matched commit).
+        - Walks the bounded commit history from `remote_branch_sha` back to `expected_branch_sha`
+          (up to `max_ancestor_depth`) so a write followed by subsequent legitimate updates can
+          still be verified at its exact commit, while never misattributing subsequent updates.
         - Never claims NOT_APPLIED merely from unchanged branch HEAD (request may still be
           in-flight -> returns `UNKNOWN_IN_FLIGHT_OR_UNAPPLIED`).
         - Always sets `auto_retry_allowed=False` to prohibit blind retries.
@@ -1369,6 +1374,8 @@ class GitHubAdapter:
         checked_branch, checked_path = self.policy.assert_write_target(branch, path)
         if not OPERATION_ID_PATTERN.fullmatch(operation_id):
             raise ValueError(f"Invalid operation_id format: '{operation_id}'.")
+        if max_ancestor_depth < 1:
+            raise ValueError("max_ancestor_depth must be >= 1.")
 
         remote_ref = self.get_ref(checked_branch)
         try:
@@ -1393,12 +1400,41 @@ class GitHubAdapter:
                 auto_retry_allowed=False,
             )
 
-        remote_commit = self.get_commit(remote_ref.commit_sha)
-        op_exact_ok, op_match_status = match_exact_operation_id(
-            remote_commit.message, operation_id
-        )
-        if op_match_status == "DUPLICATE_OR_AMBIGUOUS":
-            # Duplicate/ambiguous Operation-Id markers cannot prove attribution -> stay UNKNOWN
+        # Walk bounded first-parent ancestry from remote HEAD back toward expected_branch_sha
+        cur_sha: str | None = remote_ref.commit_sha
+        visited: set[str] = set()
+        matched_commits: list[CommitInfo] = []
+        reached_expected_base = False
+
+        for _ in range(max_ancestor_depth):
+            if cur_sha is None or cur_sha in visited:
+                break
+            visited.add(cur_sha)
+            commit = self.get_commit(cur_sha)
+            op_exact_ok, op_match_status = match_exact_operation_id(
+                commit.message, operation_id
+            )
+            if op_match_status == "DUPLICATE_OR_AMBIGUOUS":
+                return UnknownWriteReconciliation(
+                    branch=checked_branch,
+                    path=checked_path,
+                    operation_id=operation_id,
+                    remote_branch_sha=remote_ref.commit_sha,
+                    outcome="UNKNOWN_AMBIGUOUS_OP_ID",
+                    matched_commit_sha=None,
+                    remote_blob_sha=r_blob,
+                    remote_content_sha256=r_sha256,
+                    auto_retry_allowed=False,
+                )
+            if op_exact_ok:
+                matched_commits.append(commit)
+
+            if expected_branch_sha in commit.parent_shas:
+                reached_expected_base = True
+                break
+            cur_sha = commit.parent_shas[0] if commit.parent_shas else None
+
+        if len(matched_commits) > 1:
             return UnknownWriteReconciliation(
                 branch=checked_branch,
                 path=checked_path,
@@ -1411,26 +1447,29 @@ class GitHubAdapter:
                 auto_retry_allowed=False,
             )
 
-        op_matched = (
-            op_exact_ok
-            and expected_branch_sha in remote_commit.parent_shas
-            and r_sha256 == expected_content_sha256
-        )
-        if op_matched:
-            return UnknownWriteReconciliation(
-                branch=checked_branch,
-                path=checked_path,
-                operation_id=operation_id,
-                remote_branch_sha=remote_ref.commit_sha,
-                outcome="APPLIED_VERIFIED_BY_OP_ID",
-                matched_commit_sha=remote_ref.commit_sha,
-                remote_blob_sha=r_blob,
-                remote_content_sha256=r_sha256,
-                auto_retry_allowed=False,
-            )
-
-        if op_exact_ok:
-            # Exact Operation-Id line found, but parent commit or content SHA-256 mismatch -> stay UNKNOWN
+        if len(matched_commits) == 1:
+            matched = matched_commits[0]
+            if expected_branch_sha in matched.parent_shas:
+                try:
+                    at_matched = self.get_file(checked_path, ref=matched.commit_sha)
+                    m_blob = at_matched.blob_sha
+                    m_sha256 = at_matched.content_sha256
+                except GitHubNotFoundError:
+                    m_blob = None
+                    m_sha256 = None
+                if m_sha256 == expected_content_sha256:
+                    return UnknownWriteReconciliation(
+                        branch=checked_branch,
+                        path=checked_path,
+                        operation_id=operation_id,
+                        remote_branch_sha=remote_ref.commit_sha,
+                        outcome="APPLIED_VERIFIED_BY_OP_ID",
+                        matched_commit_sha=matched.commit_sha,
+                        remote_blob_sha=m_blob,
+                        remote_content_sha256=m_sha256,
+                        auto_retry_allowed=False,
+                    )
+            # Exact Operation-Id found, but wrong parent or content mismatch -> stay UNKNOWN
             return UnknownWriteReconciliation(
                 branch=checked_branch,
                 path=checked_path,
@@ -1443,7 +1482,8 @@ class GitHubAdapter:
                 auto_retry_allowed=False,
             )
 
-        if r_sha256 == expected_content_sha256:
+        # No commit in inspected history carried our Operation-Id
+        if reached_expected_base and r_sha256 == expected_content_sha256:
             return UnknownWriteReconciliation(
                 branch=checked_branch,
                 path=checked_path,

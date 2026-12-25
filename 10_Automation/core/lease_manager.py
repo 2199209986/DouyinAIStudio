@@ -1,31 +1,38 @@
-"""Isolated Persistent Lease State Machine & Concurrency Control (DY-DEV-001-05 V1.0).
+"""Isolated Persistent Lease State Machine & Concurrency Control (DY-DEV-001-05-R1 V1.0).
 
-Stage 5 Architecture & Safety Guarantees:
-- Independent Draft 2020-12 lease schema (`lease_record_schema.json` + FormatChecker)
-  binding repo, task_id, revision, task_commit_sha, task_blob_sha, task_content_sha256,
-  immutable claim_commit_sha, claim_blob_sha, owner_id, lease_id, monotonic epoch /
-  fencing_token, issued_at, last_heartbeat_at, expires_at, operation_id, and append-only
-  audit_trail.
-- Shared coordination via GitHub GraphQL `createCommitOnBranch(expectedHeadOid=...)` CAS
-  on a FIXED isolated coordination branch and FIXED disjoint task/claim/lease directories.
-- NEVER overwrites original `.claim.json` history.
-- Monotonic Fencing Token (`fencing_token == epoch`, strictly increasing on every takeover):
-  - All renewals, releases, takeovers, and fenced writes verify current `owner_id`, exact
-    `epoch` / `fencing_token`, and exact `expectedHeadOid` + `expected_file_sha`.
-  - Old/zombie lease holders (e.g., returning after GC pause or network partition) are
-    rejected with `StaleFencingTokenError` and cannot perform protected isolated writes.
-- Conservative clock-skew & takeover safety:
-  - Candidate isolated test parameters: heartbeat=60s, TTL=300s, skew_margin=30s
-    (explicitly isolated test candidates ONLY, NOT production SLA commitments).
-  - Never declares a lease take-overable solely from local wall clock or missed heartbeats:
-    requires `now >= expires_at + clock_skew_margin` AND explicit `PriorHolderStatusCheck`
-    confirming prior execution halted & zero unresolved operations, plus zero unresolved
-    local journal intents. Otherwise denies takeover (`TAKEOVER_DENIED_UNSAFE`).
-- Durable atomic pre-request journal (`ClaimAttemptJournal`):
-  - Single-lock atomic freeze check + `PENDING_BEFORE_SEND` registration.
-  - Default-required for ALL non-mock transports.
-  - Explicitly bounded: does NOT claim strict Exactly-Once execution or cross-machine
-    global freezing via local files.
+Stage 5-R1 Security & Durability Guarantees:
+- P0-01 (Protected Artifact Write Journal & Unified Freeze Scope):
+  - `fenced_isolated_write` atomically checks unified per-task unresolved intents across
+    claim, lease, AND artifact scopes under ONE journal lock, persists `PENDING_BEFORE_SEND`
+    (binding target path, content SHA-256, task_commit_sha, epoch, fencing_token, owner_id,
+    expected HEAD, and operation_id) BEFORE sending GraphQL CAS, enforces read-back, freezes
+    ALL uncertain outcomes (`UNKNOWN_FROZEN`), prohibits blind retries, and supports post-restart
+    reconciliation (`reconcile_frozen_artifact_write`).
+  - Renew, release, and takeover also enforce the exact same unified per-task unresolved scope.
+- P0-02 (Strict Simulated Takeover Evidence Boundary):
+  - `STAGE_5_REAL_EXECUTION_TAKEOVER_HARD_DENY = True`: real cross-machine execution takeover
+    is default-denied; raw caller booleans/strings (`PriorHolderStatusCheck`) are rejected.
+  - Only `SimulatedTakeoverEvidence` (`evidence_mode="SIMULATED_ISOLATED_TEST_ONLY"`) bound to
+    `(task_id, revision, prior_lease_id, prior_owner_id, prior_epoch, fixed_head_oid,
+    evidence_source, issued_at, expires_at, evidence_id)` is accepted on the isolated simulated
+    takeover entry (`takeover_lease_simulated`). Expired, mismatched, or replayed `evidence_id`
+    (tracked durably in the journal) is strictly rejected.
+- P1-03 (Authoritative Task Version, Claim Binding & Per-Task Artifact Isolation):
+  - Fixed disjoint `artifact_directory` per manager; every artifact path MUST reside under
+    `<artifact_directory>/<task_id>__rev<revision>/` (blocking cross-task overwrite & escape).
+  - `renew_lease`, `takeover_lease_simulated`, and `fenced_isolated_write` re-verify BOTH
+    authoritative task version AND immutable `.claim.json` binding at the exact CAS HEAD,
+    rejecting higher published revisions, task content drift, or altered claim records.
+  - `release_lease` permits controlled halt & release of obsolete revisions while recording
+    the superseding revision in the append-only audit trail.
+- P1-04 (Clock Rollback Fail-Closed, Deep Audit Validation & Ancestor Reconciliation):
+  - Raises `ClockRollbackError` whenever local clock precedes recorded `last_heartbeat_at` or
+    `issued_at` (never silently clamping a rolled-back clock).
+  - Validates semantic `audit_trail` consistency (CREATE-first, unique `operation_id`s,
+    monotonic timestamps, legal state transitions, epoch/owner/lease_id continuity, terminal
+    RELEASE enforcement, `previous_lease_id` link, and top-level status alignment).
+  - Unknown-write reconciliation checks bounded commit ancestry via `reconcile_unknown_write`
+    at the exact matched commit so subsequent legitimate updates never misattribute history.
 
 Stage 5 Hard Stop-Gate:
 - Formal remote authorization remains hard-denied; all 4 safety switches default False;
@@ -72,9 +79,9 @@ from .claim_manager import (
     ClaimFrozenError,
     ClaimJournalError,
     ClaimKey,
+    DuplicateOperationIdError,
     IsolatedClaimManager,
     PendingClaimAttempt,
-    RecoveredClaim,
 )
 from .safety import RuntimeSafetyConfig
 from .schema_validator import ENGINEERING_TASK_ID_PATTERN, WORK_ID_PATTERN
@@ -86,6 +93,10 @@ from .task_manager import (
 )
 
 STAGE_5_ISOLATED_LEASE_ONLY: bool = True
+STAGE_5_REAL_EXECUTION_TAKEOVER_HARD_DENY: bool = True
+SIMULATED_EVIDENCE_MODE: str = "SIMULATED_ISOLATED_TEST_ONLY"
+
+DEFAULT_ISOLATED_ARTIFACT_DIR: str = "11_Tests/sandbox_probes/dy_dev_001_05_artifacts"
 
 # Isolated test candidate timing parameters ONLY (NOT production commitments!)
 CANDIDATE_HEARTBEAT_INTERVAL_SECONDS: int = 60
@@ -93,6 +104,7 @@ CANDIDATE_LEASE_TTL_SECONDS: int = 300
 CANDIDATE_CLOCK_SKEW_MARGIN_SECONDS: int = 30
 
 LEASE_ID_PATTERN = re.compile(r"^lease-[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
+EVIDENCE_ID_PATTERN = re.compile(r"^ev-[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
 LEASE_FILENAME_SUFFIX = ".lease.json"
 
 _LEASE_SCHEMA_PATH = Path(__file__).resolve().with_name("lease_record_schema.json")
@@ -110,11 +122,15 @@ class LeaseError(ValueError):
 
 
 class LeaseRecordCorruptError(LeaseError):
-    """Raised when a remote lease JSON fails Draft 2020-12 schema, binding, or audit checks."""
+    """Raised when a remote lease JSON fails Draft 2020-12 schema, binding, or semantic audit checks."""
 
 
 class LeaseStateTransitionError(LeaseError):
     """Raised when an illegal lease state transition (e.g., duplicate release) is attempted."""
+
+
+class ClockRollbackError(LeaseError):
+    """Raised when local clock rolls back earlier than recorded lease timestamps."""
 
 
 class LeaseOwnershipError(PermissionError):
@@ -126,7 +142,7 @@ class StaleFencingTokenError(PermissionError):
 
 
 class LeaseTakeoverDeniedError(PermissionError):
-    """Raised when takeover pre-conditions (skew margin, prior status, unresolved ops) are unmet."""
+    """Raised when takeover pre-conditions or simulated evidence validation fail."""
 
 
 class LeaseStatus(str, Enum):
@@ -147,6 +163,7 @@ class LeaseOutcome(str, Enum):
     RENEWED = "RENEWED"
     RELEASED = "RELEASED"
     TAKEN_OVER = "TAKEN_OVER"
+    WRITTEN = "WRITTEN"
     ALREADY_LEASED = "ALREADY_LEASED"
     CONFLICT_CAS = "CONFLICT_CAS"
     TAKEOVER_DENIED_UNSAFE = "TAKEOVER_DENIED_UNSAFE"
@@ -154,24 +171,27 @@ class LeaseOutcome(str, Enum):
     VERIFIED_BY_OP_ID = "VERIFIED_BY_OP_ID"
 
 
-# Canonical Stage 5 lease state machine transition table
 ALLOWED_LEASE_TRANSITIONS: Mapping[LeaseStatus, frozenset[LeaseStatus]] = {
     LeaseStatus.ACTIVE: frozenset(
         {
-            LeaseStatus.ACTIVE,  # Heartbeat renewal (same owner/epoch) or takeover (new epoch+1)
-            LeaseStatus.RELEASED,  # Safe release by current owner & epoch
-            LeaseStatus.SUPERSEDED,  # Superseded snapshot marker
-            LeaseStatus.FROZEN_UNKNOWN,  # Frozen on uncertain outcome
+            LeaseStatus.ACTIVE,
+            LeaseStatus.RELEASED,
+            LeaseStatus.SUPERSEDED,
+            LeaseStatus.FROZEN_UNKNOWN,
         }
     ),
-    LeaseStatus.RELEASED: frozenset(),  # Strict terminal (duplicate release forbidden)
-    LeaseStatus.SUPERSEDED: frozenset(),  # Strict terminal
-    LeaseStatus.FROZEN_UNKNOWN: frozenset(),  # Frozen until explicit reconciliation
+    LeaseStatus.RELEASED: frozenset(),
+    LeaseStatus.SUPERSEDED: frozenset(),
+    LeaseStatus.FROZEN_UNKNOWN: frozenset(),
 }
 
 
 def generate_lease_id() -> str:
     return f"lease-{uuid.uuid4().hex[:16]}"
+
+
+def generate_evidence_id() -> str:
+    return f"ev-{uuid.uuid4().hex[:16]}"
 
 
 def _format_utc(dt: datetime) -> str:
@@ -187,6 +207,12 @@ def _parse_utc(raw: str) -> datetime:
     dt = datetime.fromisoformat(cleaned)
     if dt.tzinfo is None:
         raise LeaseRecordCorruptError(f"Timestamp missing timezone offset: '{raw}'.")
+    return dt.astimezone(timezone.utc)
+
+
+def _normalize_dt(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
 
 
@@ -237,7 +263,7 @@ class LeaseAuditEntry:
 
 @dataclass(frozen=True)
 class LeaseRecord:
-    """Immutable isolated persistent lease record validated against Draft 2020-12 schema."""
+    """Immutable isolated persistent lease record validated against Draft 2020-12 schema & semantic audit rules."""
 
     schema_version: str
     namespace: str
@@ -333,7 +359,6 @@ class LeaseRecord:
                 f"Lease record schema validation failed: {formatted}"
             )
 
-        # Strict Python bool-vs-int guards
         for int_field in (
             "revision",
             "epoch",
@@ -416,7 +441,6 @@ class LeaseRecord:
                     f"Lease task_path violates simulated namespace: {err}"
                 ) from err
 
-        # Validate timestamps & monotonic ordering
         issued_dt = _parse_utc(data["issued_at"])
         hb_dt = _parse_utc(data["last_heartbeat_at"])
         exp_dt = _parse_utc(data["expires_at"])
@@ -425,9 +449,13 @@ class LeaseRecord:
         if exp_dt <= hb_dt:
             raise LeaseRecordCorruptError("expires_at must be strictly after last_heartbeat_at.")
 
-        # Validate append-only monotonic audit_trail
+        # P1-04 Deep Semantic Audit Trail Verification (far beyond structural schema!)
         entries: list[LeaseAuditEntry] = []
-        prev_epoch = 0
+        seen_op_ids: set[str] = set()
+        epoch_to_lease_id: dict[int, str] = {}
+        prev_entry: LeaseAuditEntry | None = None
+        prev_ts: datetime | None = None
+
         for idx, raw_entry in enumerate(data["audit_trail"], start=1):
             entry = LeaseAuditEntry.from_dict(raw_entry)
             if type(entry.seq) is not int or entry.seq != idx:
@@ -436,15 +464,104 @@ class LeaseRecord:
                 )
             if type(entry.epoch) is not int or type(entry.fencing_token) is not int:
                 raise LeaseRecordCorruptError("Audit trail epoch/fencing_token must be strict ints.")
-            if entry.fencing_token != entry.epoch or entry.epoch < prev_epoch:
+            if entry.fencing_token != entry.epoch:
+                raise LeaseRecordCorruptError("Audit trail fencing_token must equal epoch.")
+            if entry.operation_id in seen_op_ids:
                 raise LeaseRecordCorruptError(
-                    "Audit trail fencing_token/epoch monotonicity violated."
+                    f"Audit trail contains duplicate operation_id '{entry.operation_id}'."
                 )
-            prev_epoch = entry.epoch
+            seen_op_ids.add(entry.operation_id)
+
+            entry_ts = _parse_utc(entry.timestamp)
+            if prev_ts is not None and entry_ts < prev_ts:
+                raise LeaseRecordCorruptError(
+                    f"Audit trail timestamp regression at seq={idx} ({entry.timestamp} < {prev_entry.timestamp if prev_entry else ''})."
+                )
+
+            if idx == 1:
+                if entry.action != "CREATE" or entry.epoch != 1:
+                    raise LeaseRecordCorruptError(
+                        "Audit trail seq=1 MUST be action='CREATE' with epoch=1."
+                    )
+            else:
+                assert prev_entry is not None
+                if prev_entry.action in ("RELEASE", "FREEZE"):
+                    raise LeaseRecordCorruptError(
+                        f"Illegal audit trail transition after terminal/frozen action '{prev_entry.action}' at seq={idx}."
+                    )
+                if entry.action == "CREATE":
+                    raise LeaseRecordCorruptError(
+                        f"Duplicate CREATE action in audit trail at seq={idx}."
+                    )
+                elif entry.action in ("RENEW", "RELEASE", "FREEZE"):
+                    if (
+                        entry.epoch != prev_entry.epoch
+                        or entry.lease_id != prev_entry.lease_id
+                        or entry.owner_id != prev_entry.owner_id
+                    ):
+                        raise LeaseRecordCorruptError(
+                            f"Audit trail {entry.action} at seq={idx} mutated epoch/lease_id/owner_id unexpectedly."
+                        )
+                elif entry.action == "TAKEOVER":
+                    if entry.epoch != prev_entry.epoch + 1:
+                        raise LeaseRecordCorruptError(
+                            f"Audit trail TAKEOVER at seq={idx} must increment epoch by exactly +1 "
+                            f"(got {prev_entry.epoch}->{entry.epoch})."
+                        )
+                    if entry.lease_id == prev_entry.lease_id:
+                        raise LeaseRecordCorruptError(
+                            f"Audit trail TAKEOVER at seq={idx} must issue a fresh lease_id."
+                        )
+
+            epoch_to_lease_id[entry.epoch] = entry.lease_id
+            prev_entry = entry
+            prev_ts = entry_ts
             entries.append(entry)
-        if entries[-1].epoch != data["epoch"] or entries[-1].operation_id != data["operation_id"]:
+
+        last = entries[-1]
+        if (
+            last.epoch != data["epoch"]
+            or last.fencing_token != data["fencing_token"]
+            or last.lease_id != data["lease_id"]
+            or last.owner_id != data["owner_id"]
+            or last.operation_id != data["operation_id"]
+            or last.timestamp != data["last_heartbeat_at"]
+        ):
             raise LeaseRecordCorruptError(
-                "Latest audit_trail entry must match current lease epoch and operation_id."
+                "Latest audit_trail entry must exactly match top-level epoch, lease_id, owner_id, operation_id, and last_heartbeat_at."
+            )
+
+        # Verify top-level status matches final audit action semantically
+        status_val = data["status"]
+        if status_val == LeaseStatus.RELEASED.value and last.action != "RELEASE":
+            raise LeaseRecordCorruptError("status='RELEASED' requires final audit action='RELEASE'.")
+        if status_val == LeaseStatus.ACTIVE.value and last.action not in (
+            "CREATE",
+            "RENEW",
+            "TAKEOVER",
+        ):
+            raise LeaseRecordCorruptError(
+                f"status='ACTIVE' inconsistent with final audit action='{last.action}'."
+            )
+        if status_val == LeaseStatus.FROZEN_UNKNOWN.value and last.action != "FREEZE":
+            raise LeaseRecordCorruptError("status='FROZEN_UNKNOWN' requires final audit action='FREEZE'.")
+
+        # Verify previous_lease_id matches the recorded lease_id of epoch - 1
+        if data["epoch"] > 1:
+            expected_prev_lid = epoch_to_lease_id.get(data["epoch"] - 1)
+            if expected_prev_lid is None or data["previous_lease_id"] != expected_prev_lid:
+                raise LeaseRecordCorruptError(
+                    f"previous_lease_id '{data['previous_lease_id']}' does not match epoch {data['epoch'] - 1} "
+                    f"lease_id '{expected_prev_lid}' in audit_trail."
+                )
+
+        # Verify issued_at equals the timestamp of the current epoch's CREATE/TAKEOVER entry
+        epoch_start_entries = [
+            e for e in entries if e.epoch == data["epoch"] and e.action in ("CREATE", "TAKEOVER")
+        ]
+        if len(epoch_start_entries) != 1 or epoch_start_entries[0].timestamp != data["issued_at"]:
+            raise LeaseRecordCorruptError(
+                "issued_at must match the CREATE/TAKEOVER audit timestamp of the current epoch."
             )
 
         return cls(
@@ -465,7 +582,7 @@ class LeaseRecord:
             owner_id=data["owner_id"],
             epoch=data["epoch"],
             fencing_token=data["fencing_token"],
-            status=data["status"],
+            status=status_val,
             issued_at=data["issued_at"],
             last_heartbeat_at=data["last_heartbeat_at"],
             expires_at=data["expires_at"],
@@ -492,11 +609,10 @@ class RecoveredLease:
 
 @dataclass(frozen=True)
 class PriorHolderStatusCheck:
-    """Explicit pre-takeover verification evidence confirming prior holder halted safely.
+    """DEPRECATED Stage 5 raw-boolean placeholder — REJECTED by DY-DEV-001-05-R1 P0-02!
 
-    Stage 5 security invariant: takeover CANNOT proceed solely from local wall clock or
-    missed heartbeat; caller must explicitly supply verifiable prior execution status and
-    confirmation of no unresolved operations (otherwise takeover is denied).
+    Retained strictly so callers/tests can verify that raw booleans & non-empty strings
+    are NEVER accepted as trusted takeover evidence.
     """
 
     prior_owner_id: str
@@ -504,6 +620,32 @@ class PriorHolderStatusCheck:
     execution_halted_confirmed: bool
     no_unresolved_operations_confirmed: bool
     evidence_source: str
+
+
+@dataclass(frozen=True)
+class SimulatedTakeoverEvidence:
+    """P0-02 Strict simulated-only takeover evidence for isolated Stage 5 testing.
+
+    Explicit boundary:
+    - Valid ONLY for isolated simulated prototype testing (`evidence_mode == SIMULATED_EVIDENCE_MODE`).
+    - NEVER proves real cross-machine execution halt or global zero-unresolved-ops!
+    - Binds task_id, revision, prior_lease_id, prior_owner_id, prior_epoch, fixed_head_oid,
+      evidence_source, issued_at, expires_at, and one-time `evidence_id` (replay-protected).
+    """
+
+    evidence_id: str
+    task_id: str
+    revision: int
+    prior_lease_id: str
+    prior_owner_id: str
+    prior_epoch: int
+    fixed_head_oid: str
+    evidence_source: str
+    issued_at: str
+    expires_at: str
+    simulated_prior_halt_confirmed: bool = True
+    simulated_no_unresolved_ops_confirmed: bool = True
+    evidence_mode: str = SIMULATED_EVIDENCE_MODE
 
 
 @dataclass(frozen=True)
@@ -530,21 +672,27 @@ class LeaseOperationResult:
 
 @dataclass(frozen=True)
 class FencedWriteResult:
-    """Result of a fencing-token-protected isolated artifact write."""
+    """Result of a fencing-token-protected isolated artifact write or reconciliation."""
 
+    outcome: LeaseOutcome
     claim_key: str
     owner_id: str
     fencing_token: int
     artifact_path: str
-    commit_sha: str
-    blob_sha: str
     operation_id: str
+    commit_sha: str | None = None
+    blob_sha: str | None = None
+    content_sha256: str | None = None
+    reconciliation: UnknownWriteReconciliation | None = None
+    detail: str = ""
+    frozen: bool = False
+    auto_retry_allowed: bool = False
     execution_triggered: bool = False
     formal_execution_authorized: bool = False
 
 
 class IsolatedLeaseManager:
-    """Isolated GitHub-CAS persistent lease manager with monotonic fencing tokens."""
+    """Isolated GitHub-CAS persistent lease manager with monotonic fencing tokens & R1 safeguards."""
 
     def __init__(
         self,
@@ -554,6 +702,7 @@ class IsolatedLeaseManager:
         task_directory: str = DEFAULT_AUTHORITATIVE_SIMULATED_TASK_DIR,
         claim_directory: str,
         lease_directory: str,
+        artifact_directory: str = DEFAULT_ISOLATED_ARTIFACT_DIR,
         executor_id: str,
         journal: ClaimAttemptJournal | None = None,
         task_manager: TaskManager | None = None,
@@ -580,22 +729,19 @@ class IsolatedLeaseManager:
         norm_task_dir = normalize_repo_path(task_directory.rstrip("/"))
         norm_claim_dir = normalize_repo_path(claim_directory.rstrip("/"))
         norm_lease_dir = normalize_repo_path(lease_directory.rstrip("/"))
+        norm_artifact_dir = normalize_repo_path(artifact_directory.rstrip("/"))
 
-        # Enforce disjoint fixed isolated directories and isolated branch
-        for name, d in (
-            ("claim_directory", norm_claim_dir),
-            ("lease_directory", norm_lease_dir),
-        ):
+        for d in (norm_claim_dir, norm_lease_dir, norm_artifact_dir):
             adapter.policy.assert_write_target(
                 coordination_branch, f"{d}/__scope_probe__.json"
             )
-        dirs = [norm_task_dir, norm_claim_dir, norm_lease_dir]
+        dirs = [norm_task_dir, norm_claim_dir, norm_lease_dir, norm_artifact_dir]
         for i in range(len(dirs)):
             for j in range(i + 1, len(dirs)):
                 a, b = dirs[i], dirs[j]
                 if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
                     raise TaskNamespaceViolationError(
-                        f"Coordination directories must be strictly disjoint: '{a}' overlaps '{b}'."
+                        f"Coordination & artifact directories must be strictly disjoint: '{a}' overlaps '{b}'."
                     )
 
         resolved_safety = safety_config or RuntimeSafetyConfig()
@@ -609,7 +755,6 @@ class IsolatedLeaseManager:
             f"{norm_task_dir}/__scope_probe__.task.json", TaskNamespace.SIMULATED
         )
 
-        # Default-require durable journal for ALL non-mock transports
         transport = getattr(adapter, "_transport", None)
         is_explicit_test_mock = bool(getattr(transport, "is_in_memory_test_mock", False) is True)
         must_be_durable = (
@@ -624,7 +769,6 @@ class IsolatedLeaseManager:
                 "ClaimAttemptJournal(journal_path=...)."
             )
 
-        # Bind an IsolatedClaimManager strictly on the same fixed coordination scope
         self._claim_manager = IsolatedClaimManager(
             adapter,
             claim_branch=coordination_branch,
@@ -643,6 +787,7 @@ class IsolatedLeaseManager:
         self._task_directory = norm_task_dir
         self._claim_directory = norm_claim_dir
         self._lease_directory = norm_lease_dir
+        self._artifact_directory = norm_artifact_dir
         self._executor_id = executor_id
         self._journal = resolved_journal
         self._safety = resolved_safety
@@ -664,6 +809,10 @@ class IsolatedLeaseManager:
         return self._lease_directory
 
     @property
+    def artifact_directory(self) -> str:
+        return self._artifact_directory
+
+    @property
     def journal(self) -> ClaimAttemptJournal:
         return self._journal
 
@@ -674,18 +823,33 @@ class IsolatedLeaseManager:
     def lease_path_for(self, key: ClaimKey) -> str:
         return f"{self._lease_directory}/{key.task_id}__rev{key.revision}{LEASE_FILENAME_SUFFIX}"
 
+    def artifact_prefix_for(self, key: ClaimKey) -> str:
+        return f"{self._artifact_directory}/{key.task_id}__rev{key.revision}/"
+
     def _lease_journal_key(self, key: ClaimKey) -> str:
         return f"lease::{key.canonical}"
+
+    def _artifact_journal_key(self, key: ClaimKey) -> str:
+        return f"artifact::{key.canonical}"
+
+    def _assert_no_clock_rollback(self, rec: LeaseRecord, now_dt: datetime) -> datetime:
+        """P1-04: Strictly reject backward clock rollback relative to recorded lease timestamps."""
+        cur = _normalize_dt(now_dt)
+        issued_dt = _parse_utc(rec.issued_at)
+        prev_hb_dt = _parse_utc(rec.last_heartbeat_at)
+        if cur < issued_dt or cur < prev_hb_dt:
+            raise ClockRollbackError(
+                f"Local clock rollback detected for '{rec.claim_key}': "
+                f"now={_format_utc(cur)} precedes last_heartbeat_at={rec.last_heartbeat_at} "
+                f"or issued_at={rec.issued_at}; failing closed."
+            )
+        return cur
 
     def evaluate_expiry(
         self, lease: LeaseRecord, *, now: datetime | None = None
     ) -> LeaseExpiryState:
-        """Conservatively evaluate lease expiration with explicit clock-skew safety margin."""
-        cur = now if now is not None else self._clock()
-        if cur.tzinfo is None:
-            cur = cur.replace(tzinfo=timezone.utc)
-        else:
-            cur = cur.astimezone(timezone.utc)
+        """Conservatively evaluate lease expiration with clock-skew safety margin."""
+        cur = _normalize_dt(now if now is not None else self._clock())
         exp_dt = _parse_utc(lease.expires_at)
         skew_deadline = exp_dt + timedelta(seconds=self._clock_skew_margin)
         if cur < exp_dt:
@@ -694,10 +858,63 @@ class IsolatedLeaseManager:
             return LeaseExpiryState.EXPIRED_WITHIN_SKEW_MARGIN
         return LeaseExpiryState.EXPIRED_PAST_SKEW_MARGIN
 
+    def _verify_task_and_claim_binding_at_head(
+        self,
+        rec: LeaseRecord,
+        head_sha: str,
+        *,
+        allow_obsolete_revision: bool = False,
+    ) -> tuple[bool, int]:
+        """P1-03: Re-verify immutable claim record AND authoritative task version at exact CAS HEAD.
+
+        Returns `(is_latest_revision, latest_published_revision)`.
+        Raises `TaskVersionConflictError` on claim mutation, task content drift, missing task,
+        or (when `allow_obsolete_revision=False`) higher published revision.
+        """
+        claim_now = self._claim_manager.get_existing_claim(
+            rec.task_id, rec.revision, ref=head_sha
+        )
+        if claim_now is None:
+            raise TaskVersionConflictError(
+                f"Original claim record for '{rec.claim_key}' is missing at commit {head_sha[:8]}."
+            )
+        if (
+            claim_now.blob_sha != rec.claim_blob_sha
+            or claim_now.record.task_commit_sha != rec.task_commit_sha
+            or claim_now.record.task_blob_sha != rec.task_blob_sha
+            or claim_now.record.task_content_sha256 != rec.task_content_sha256
+            or claim_now.record.task_path != rec.task_path
+        ):
+            raise TaskVersionConflictError(
+                f"Original claim record binding changed for '{rec.claim_key}' at {head_sha[:8]}."
+            )
+
+        reverified_task = self._task_manager.load_and_bind_task(
+            rec.task_path,
+            commit_sha=rec.task_commit_sha,
+            namespace=TaskNamespace.SIMULATED,
+            expected_repo=self.repo_full_name,
+            expected_blob_sha=rec.task_blob_sha,
+            expected_content_sha256=rec.task_content_sha256,
+            expected_task_id=rec.task_id,
+            expected_revision=rec.revision,
+            strict_schema=True,
+        )
+        auth_ver = self._task_manager.verify_authoritative_task_version(
+            task_directory=self._task_directory,
+            authority_commit_sha=head_sha,
+            candidate=reverified_task,
+        )
+        if not auth_ver.is_latest and not allow_obsolete_revision:
+            raise TaskVersionConflictError(
+                f"Task '{rec.claim_key}' is superseded by newer published revision "
+                f"{auth_ver.latest_published_revision} at {head_sha[:8]}; rejecting renew/takeover/write."
+            )
+        return auth_ver.is_latest, auth_ver.latest_published_revision
+
     def get_lease(
         self, task_id: str, revision: int, *, ref: str | None = None
     ) -> RecoveredLease | None:
-        """Read and strictly validate a single lease record from the isolated branch."""
         key = ClaimKey(task_id, revision)
         path = self.lease_path_for(key)
         resolved_ref = (
@@ -727,7 +944,6 @@ class IsolatedLeaseManager:
     def recover_all_leases(
         self, *, ref: str | None = None
     ) -> tuple[RecoveredLease, ...]:
-        """Recover and strictly validate ALL lease records in `lease_directory` (fail-closed)."""
         resolved_commit = (
             ref
             if (ref is not None and SHA40_PATTERN.fullmatch(ref))
@@ -774,14 +990,14 @@ class IsolatedLeaseManager:
         return tuple(recovered)
 
     def _assert_no_unresolved_journal_intents(self, key: ClaimKey) -> None:
-        for jkey in (key.canonical, self._lease_journal_key(key)):
-            frozen = self._journal.has_frozen_attempt(jkey)
-            if frozen is not None:
-                raise ClaimFrozenError(
-                    f"Key '{jkey}' is frozen by unresolved intent "
-                    f"(operation_id='{frozen.operation_id}', state='{frozen.state}'); "
-                    "reconcile before any lease mutation."
-                )
+        # Unified per-task check across claim, lease, AND artifact scopes!
+        frozen = self._journal.has_frozen_attempt(key.canonical)
+        if frozen is not None:
+            raise ClaimFrozenError(
+                f"Task '{key.canonical}' is frozen by unresolved {frozen.op_scope} intent "
+                f"(operation_id='{frozen.operation_id}', state='{frozen.state}'); "
+                "reconcile before any claim/lease/artifact mutation."
+            )
 
     def _execute_cas_lease_write(
         self,
@@ -793,10 +1009,10 @@ class IsolatedLeaseManager:
         commit_headline: str,
         success_outcome: LeaseOutcome,
         detail: str,
+        consume_evidence_id: str | None = None,
     ) -> LeaseOperationResult:
         lease_path = self.lease_path_for(key)
         payload_bytes = new_record.to_json_bytes()
-        # Self-validate serialized record strictly before writing
         LeaseRecord.from_json_bytes(
             payload_bytes,
             expected_repo=self.repo_full_name,
@@ -820,9 +1036,18 @@ class IsolatedLeaseManager:
             payload_sha256=payload_sha256,
             created_at=new_record.last_heartbeat_at,
             state="PENDING_BEFORE_SEND",
+            op_scope="lease",
+            epoch=new_record.epoch,
+            fencing_token=new_record.fencing_token,
+            task_commit_sha=new_record.task_commit_sha,
+            evidence_id=consume_evidence_id,
         )
-        # Single-lock atomic check-and-register BEFORE send!
-        self._journal.check_and_record_pending(pending, enforce_unfrozen_key=True)
+        # Single-lock atomic check across ALL task scopes + one-time evidence consumption!
+        self._journal.check_and_record_pending(
+            pending,
+            enforce_unfrozen_key=True,
+            consume_evidence_id=consume_evidence_id,
+        )
 
         def _verify_saved(_intent: PendingWriteIntent) -> None:
             if self._journal.get(op_id) is None:
@@ -931,7 +1156,6 @@ class IsolatedLeaseManager:
                         execution_triggered=False,
                         formal_execution_authorized=False,
                     )
-                # Same op_id but unproven attribution -> MUST stay UNKNOWN_FROZEN!
                 self._journal.update_state(
                     op_id, "UNKNOWN_FROZEN", last_error=f"Unproven same op_id ({rec.outcome})"
                 )
@@ -1004,14 +1228,7 @@ class IsolatedLeaseManager:
         operation_id: str | None = None,
         observed_branch_sha: str | None = None,
     ) -> LeaseOperationResult:
-        """Create initial Epoch-1 persistent lease strictly bound to an existing verified claim.
-
-        Guarantees:
-        - Verifies the original `.claim.json` at `claim_commit_sha` (NEVER overwrites it!).
-        - Requires caller `executor_id` == original claim's `executor_id`.
-        - Re-verifies authoritative task version at `expected_branch_sha`.
-        - Rejects duplicate lease creation (`ALREADY_LEASED`).
-        """
+        """Create initial Epoch-1 persistent lease strictly bound to an existing verified claim."""
         key = ClaimKey(task_id, revision)
         if not SHA40_PATTERN.fullmatch(claim_commit_sha):
             raise LeaseError(f"claim_commit_sha must be a 40-hex commit SHA; got '{claim_commit_sha}'.")
@@ -1025,7 +1242,6 @@ class IsolatedLeaseManager:
         if not SHA40_PATTERN.fullmatch(expected_branch_sha):
             raise TaskVersionConflictError("observed_branch_sha must be a 40-hex commit SHA.")
 
-        # Verify immutable claim record exists & belongs to this executor
         claim = self._claim_manager.get_existing_claim(
             task_id, revision, ref=claim_commit_sha
         )
@@ -1038,7 +1254,6 @@ class IsolatedLeaseManager:
                 f"Executor '{self._executor_id}' cannot create initial lease for claim owned by '{claim.record.executor_id}'."
             )
 
-        # Ensure claim still exists identically at expected_branch_sha (history preserved)
         claim_at_head = self._claim_manager.get_existing_claim(
             task_id, revision, ref=expected_branch_sha
         )
@@ -1047,7 +1262,6 @@ class IsolatedLeaseManager:
                 f"Claim history integrity mismatch for '{key.canonical}' between {claim_commit_sha[:8]} and {expected_branch_sha[:8]}."
             )
 
-        # Verify authoritative task snapshot bound to expected_branch_sha
         reverified_task = self._task_manager.load_and_bind_task(
             claim.record.task_path,
             commit_sha=claim.record.task_commit_sha,
@@ -1069,7 +1283,6 @@ class IsolatedLeaseManager:
                 f"Cannot create lease for obsolete revision {revision}; latest published is {auth_ver.latest_published_revision}."
             )
 
-        # Fail-closed check of existing leases at expected_branch_sha
         existing = self.get_lease(task_id, revision, ref=expected_branch_sha)
         if existing is not None:
             return LeaseOperationResult(
@@ -1092,7 +1305,7 @@ class IsolatedLeaseManager:
         if not OPERATION_ID_PATTERN.fullmatch(op_id):
             raise LeaseError(f"Invalid operation_id '{op_id}'.")
 
-        now_dt = self._clock()
+        now_dt = _normalize_dt(self._clock())
         now_iso = _format_utc(now_dt)
         exp_iso = _format_utc(now_dt + timedelta(seconds=self._lease_ttl))
         lease_id = generate_lease_id()
@@ -1159,7 +1372,7 @@ class IsolatedLeaseManager:
         operation_id: str | None = None,
         observed_branch_sha: str | None = None,
     ) -> LeaseOperationResult:
-        """Renew heartbeat & extend TTL for an ACTIVE lease verifying owner, epoch, and HEAD."""
+        """Renew heartbeat verifying unified unresolved scope, task/claim binding, clock, owner, epoch, HEAD."""
         key = ClaimKey(task_id, revision)
         if type(expected_epoch) is not int or expected_epoch < 1:
             raise LeaseError("expected_epoch must be a positive integer.")
@@ -1189,18 +1402,21 @@ class IsolatedLeaseManager:
                 f"Cannot renew lease in non-ACTIVE status '{rec.status}'."
             )
 
-        now_dt = self._clock()
+        # P1-03: Re-verify authoritative task version & claim record binding at exact CAS HEAD!
+        self._verify_task_and_claim_binding_at_head(
+            rec, expected_branch_sha, allow_obsolete_revision=False
+        )
+
+        # P1-04: Reject backward clock rollback fail-closed!
+        now_dt = self._assert_no_clock_rollback(rec, self._clock())
         expiry_state = self.evaluate_expiry(rec, now=now_dt)
         if expiry_state is not LeaseExpiryState.VALID:
             raise LeaseStateTransitionError(
                 f"Cannot renew expired lease (state={expiry_state.value}, expires_at={rec.expires_at})."
             )
 
-        # Guard against backward local clock jump relative to last_heartbeat_at
-        prev_hb_dt = _parse_utc(rec.last_heartbeat_at)
-        effective_hb_dt = now_dt if now_dt >= prev_hb_dt else prev_hb_dt
-        hb_iso = _format_utc(effective_hb_dt)
-        new_exp_dt = effective_hb_dt + timedelta(seconds=self._lease_ttl)
+        hb_iso = _format_utc(now_dt)
+        new_exp_dt = now_dt + timedelta(seconds=self._lease_ttl)
         prev_exp_dt = _parse_utc(rec.expires_at)
         if new_exp_dt <= prev_exp_dt:
             new_exp_dt = prev_exp_dt + timedelta(seconds=1)
@@ -1210,9 +1426,8 @@ class IsolatedLeaseManager:
         if not OPERATION_ID_PATTERN.fullmatch(op_id):
             raise LeaseError(f"Invalid operation_id '{op_id}'.")
 
-        next_seq = len(rec.audit_trail) + 1
         audit_entry = LeaseAuditEntry(
-            seq=next_seq,
+            seq=len(rec.audit_trail) + 1,
             action="RENEW",
             epoch=rec.epoch,
             fencing_token=rec.fencing_token,
@@ -1274,7 +1489,7 @@ class IsolatedLeaseManager:
         operation_id: str | None = None,
         observed_branch_sha: str | None = None,
     ) -> LeaseOperationResult:
-        """Safely release an ACTIVE lease verifying owner, epoch, and HEAD (rejects duplicate release)."""
+        """Safely release an ACTIVE lease (permits controlled halt/release of obsolete revisions)."""
         key = ClaimKey(task_id, revision)
         if type(expected_epoch) is not int or expected_epoch < 1:
             raise LeaseError("expected_epoch must be a positive integer.")
@@ -1304,18 +1519,30 @@ class IsolatedLeaseManager:
                 f"Illegal release: lease '{key.canonical}' is already in terminal/non-ACTIVE status '{rec.status}'."
             )
 
-        now_dt = self._clock()
-        prev_hb_dt = _parse_utc(rec.last_heartbeat_at)
-        rel_dt = now_dt if now_dt >= prev_hb_dt else prev_hb_dt
-        rel_iso = _format_utc(rel_dt)
+        # P1-03: Verify claim integrity, while ALLOWING controlled release of superseded revisions!
+        is_latest, latest_rev = self._verify_task_and_claim_binding_at_head(
+            rec, expected_branch_sha, allow_obsolete_revision=True
+        )
+
+        # P1-04: Reject backward clock rollback fail-closed!
+        now_dt = self._assert_no_clock_rollback(rec, self._clock())
+        rel_iso = _format_utc(now_dt)
         exp_dt = _parse_utc(rec.expires_at)
-        if exp_dt <= rel_dt:
-            exp_dt = rel_dt + timedelta(seconds=1)
+        if exp_dt <= now_dt:
+            exp_dt = now_dt + timedelta(seconds=1)
         exp_iso = _format_utc(exp_dt)
 
         op_id = operation_id or generate_operation_id()
         if not OPERATION_ID_PATTERN.fullmatch(op_id):
             raise LeaseError(f"Invalid operation_id '{op_id}'.")
+
+        base_reason = reason.strip() or "released"
+        if not is_latest:
+            audit_detail = (
+                f"Controlled halt & release [obsolete_revision_superseded_by_r{latest_rev}]: {base_reason}"
+            )
+        else:
+            audit_detail = f"Safe release: {base_reason}"
 
         audit_entry = LeaseAuditEntry(
             seq=len(rec.audit_trail) + 1,
@@ -1327,7 +1554,7 @@ class IsolatedLeaseManager:
             operation_id=op_id,
             timestamp=rel_iso,
             expected_head_oid=expected_branch_sha,
-            detail=f"Safe release: {reason.strip() or 'released'}",
+            detail=audit_detail,
         )
         released = LeaseRecord(
             schema_version=rec.schema_version,
@@ -1367,29 +1594,107 @@ class IsolatedLeaseManager:
             expected_file_sha=current.blob_sha,
             commit_headline=f"lease(release): {key.canonical} epoch={rec.epoch} by {self._executor_id}",
             success_outcome=LeaseOutcome.RELEASED,
-            detail=f"Lease epoch={rec.epoch} safely released.",
+            detail=audit_detail,
         )
 
-    def takeover_lease(
+    def _validate_simulated_takeover_evidence(
+        self,
+        evidence: Any,
+        *,
+        rec: LeaseRecord,
+        expected_branch_sha: str,
+        now_dt: datetime,
+    ) -> tuple[bool, str]:
+        """P0-02: Strictly validate simulated takeover evidence binding, expiry, and replay status."""
+        if evidence is None:
+            return (
+                False,
+                "Takeover denied: missing simulated takeover evidence; real cross-machine execution "
+                "halt & zero-unresolved-ops are unproven (default-denied).",
+            )
+        if isinstance(evidence, PriorHolderStatusCheck) or not isinstance(
+            evidence, SimulatedTakeoverEvidence
+        ):
+            return (
+                False,
+                "Takeover denied: raw caller booleans/strings (PriorHolderStatusCheck) are rejected; "
+                "real execution takeover is hard-denied in Stage 5 and isolated simulated takeover "
+                "requires bound one-time SimulatedTakeoverEvidence.",
+            )
+        if evidence.evidence_mode != SIMULATED_EVIDENCE_MODE:
+            return (
+                False,
+                f"Takeover denied: invalid evidence_mode '{evidence.evidence_mode}'; "
+                f"only '{SIMULATED_EVIDENCE_MODE}' is permitted in Stage 5.",
+            )
+        if not isinstance(evidence.evidence_id, str) or not EVIDENCE_ID_PATTERN.fullmatch(
+            evidence.evidence_id
+        ):
+            return (
+                False,
+                f"Takeover denied: invalid one-time evidence_id '{evidence.evidence_id}'.",
+            )
+        if (
+            evidence.task_id != rec.task_id
+            or evidence.revision != rec.revision
+            or evidence.prior_lease_id != rec.lease_id
+            or evidence.prior_owner_id != rec.owner_id
+            or evidence.prior_epoch != rec.epoch
+            or evidence.fixed_head_oid != expected_branch_sha
+        ):
+            return (
+                False,
+                "Takeover denied: simulated evidence binding mismatch "
+                "(task_id/revision/prior_lease_id/prior_owner_id/prior_epoch/fixed_head_oid).",
+            )
+        if (
+            evidence.simulated_prior_halt_confirmed is not True
+            or evidence.simulated_no_unresolved_ops_confirmed is not True
+            or not isinstance(evidence.evidence_source, str)
+            or not evidence.evidence_source.strip()
+        ):
+            return (
+                False,
+                "Takeover denied: simulated evidence did not confirm halt, zero unresolved ops, and source.",
+            )
+        try:
+            ev_issued = _parse_utc(evidence.issued_at)
+            ev_expires = _parse_utc(evidence.expires_at)
+        except Exception as err:
+            return False, f"Takeover denied: malformed evidence timestamp ({err})."
+        if ev_expires <= ev_issued:
+            return False, "Takeover denied: evidence expires_at must be strictly after issued_at."
+        if now_dt >= ev_expires:
+            return (
+                False,
+                f"Takeover denied: simulated evidence '{evidence.evidence_id}' expired at {evidence.expires_at}.",
+            )
+        if now_dt < ev_issued:
+            return (
+                False,
+                f"Takeover denied: simulated evidence '{evidence.evidence_id}' issued_at {evidence.issued_at} is in the future.",
+            )
+        if self._journal.is_evidence_consumed(evidence.evidence_id):
+            return (
+                False,
+                f"Takeover denied: simulated evidence '{evidence.evidence_id}' was already consumed (replay rejected).",
+            )
+        return True, "OK"
+
+    def takeover_lease_simulated(
         self,
         task_id: str,
         revision: int,
         *,
         expected_prior_owner: str,
         expected_prior_epoch: int,
-        prior_status_evidence: PriorHolderStatusCheck | None,
+        simulated_evidence: SimulatedTakeoverEvidence | Any,
         operation_id: str | None = None,
         observed_branch_sha: str | None = None,
     ) -> LeaseOperationResult:
-        """Safely take over an expired ACTIVE lease, monotonically incrementing epoch/fencing_token.
+        """Isolated simulated takeover entry (P0-02): strictly requires bound one-time SimulatedTakeoverEvidence.
 
-        Conservative safety rules (Section VI):
-        - NEVER takes over solely from local time or a missed heartbeat.
-        - Requires `EXPIRED_PAST_SKEW_MARGIN` (`now >= expires_at + clock_skew_margin`).
-        - Requires explicit `prior_status_evidence` confirming prior execution halted AND
-          zero unresolved operations, PLUS zero unresolved intents in local durable journal.
-        - Atomically increments `epoch = prior_epoch + 1` and `fencing_token = epoch`,
-          preserving full `audit_trail` and original `claim_commit_sha` untouched.
+        Real cross-machine execution takeover remains hard-denied in Stage 5.
         """
         key = ClaimKey(task_id, revision)
         if type(expected_prior_epoch) is not int or expected_prior_epoch < 1:
@@ -1428,7 +1733,13 @@ class IsolatedLeaseManager:
                 formal_execution_authorized=False,
             )
 
-        now_dt = self._clock()
+        # P1-03: Re-verify authoritative task version & claim record binding at exact CAS HEAD!
+        self._verify_task_and_claim_binding_at_head(
+            rec, expected_branch_sha, allow_obsolete_revision=False
+        )
+
+        # P1-04: Reject backward clock rollback fail-closed!
+        now_dt = self._assert_no_clock_rollback(rec, self._clock())
         expiry_state = self.evaluate_expiry(rec, now=now_dt)
         if expiry_state is not LeaseExpiryState.EXPIRED_PAST_SKEW_MARGIN:
             return LeaseOperationResult(
@@ -1441,23 +1752,21 @@ class IsolatedLeaseManager:
                 existing_lease=rec,
                 detail=(
                     f"Takeover denied: lease is {expiry_state.value} "
-                    f"(expires_at={rec.expires_at}, skew_margin={self._clock_skew_margin}s); "
-                    "cannot take over before expiration + clock-skew safety margin."
+                    f"(expires_at={rec.expires_at}, skew_margin={self._clock_skew_margin}s)."
                 ),
                 auto_retry_allowed=False,
                 execution_triggered=False,
                 formal_execution_authorized=False,
             )
 
-        # Mandatory prior execution status & unresolved-op verification (never time-only!)
-        if (
-            prior_status_evidence is None
-            or prior_status_evidence.prior_owner_id != rec.owner_id
-            or prior_status_evidence.prior_epoch != rec.epoch
-            or prior_status_evidence.execution_halted_confirmed is not True
-            or prior_status_evidence.no_unresolved_operations_confirmed is not True
-            or not prior_status_evidence.evidence_source.strip()
-        ):
+        # P0-02: Strict simulated evidence binding, expiry, and one-time replay check
+        ev_ok, ev_msg = self._validate_simulated_takeover_evidence(
+            simulated_evidence,
+            rec=rec,
+            expected_branch_sha=expected_branch_sha,
+            now_dt=now_dt,
+        )
+        if not ev_ok:
             return LeaseOperationResult(
                 outcome=LeaseOutcome.TAKEOVER_DENIED_UNSAFE,
                 claim_key=key.canonical,
@@ -1466,16 +1775,13 @@ class IsolatedLeaseManager:
                 lease_branch=self._coordination_branch,
                 lease_path=lease_path,
                 existing_lease=rec,
-                detail=(
-                    "Takeover denied: cannot take over solely on elapsed time/missed heartbeat; "
-                    "prior holder execution halt and zero unresolved operations are unconfirmed. "
-                    "Keep frozen and escalate for human inspection."
-                ),
+                detail=ev_msg,
                 frozen=True,
                 auto_retry_allowed=False,
                 execution_triggered=False,
                 formal_execution_authorized=False,
             )
+        assert isinstance(simulated_evidence, SimulatedTakeoverEvidence)
 
         op_id = operation_id or generate_operation_id()
         if not OPERATION_ID_PATTERN.fullmatch(op_id):
@@ -1497,8 +1803,9 @@ class IsolatedLeaseManager:
             timestamp=now_iso,
             expected_head_oid=expected_branch_sha,
             detail=(
-                f"Safe takeover from {rec.owner_id} (epoch={rec.epoch}) -> "
-                f"{self._executor_id} (epoch={new_epoch}); evidence={prior_status_evidence.evidence_source}"
+                f"Isolated simulated takeover from {rec.owner_id} (epoch={rec.epoch}) -> "
+                f"{self._executor_id} (epoch={new_epoch}); evidence_id={simulated_evidence.evidence_id}; "
+                f"source={simulated_evidence.evidence_source}"
             ),
         )
         taken_over = LeaseRecord(
@@ -1532,16 +1839,60 @@ class IsolatedLeaseManager:
             formal_execution_authorized=False,
         )
 
-        return self._execute_cas_lease_write(
-            key=key,
-            new_record=taken_over,
-            expected_branch_sha=expected_branch_sha,
-            expected_file_sha=current.blob_sha,
-            commit_headline=(
-                f"lease(takeover): {key.canonical} epoch={rec.epoch}->{new_epoch} by {self._executor_id}"
-            ),
-            success_outcome=LeaseOutcome.TAKEN_OVER,
-            detail=f"Safe takeover succeeded: monotonic fencing_token={new_epoch} issued to {self._executor_id}.",
+        try:
+            return self._execute_cas_lease_write(
+                key=key,
+                new_record=taken_over,
+                expected_branch_sha=expected_branch_sha,
+                expected_file_sha=current.blob_sha,
+                commit_headline=(
+                    f"lease(takeover): {key.canonical} epoch={rec.epoch}->{new_epoch} by {self._executor_id}"
+                ),
+                success_outcome=LeaseOutcome.TAKEN_OVER,
+                detail=(
+                    f"Isolated simulated takeover succeeded: monotonic fencing_token={new_epoch} "
+                    f"issued to {self._executor_id} (evidence_id={simulated_evidence.evidence_id})."
+                ),
+                consume_evidence_id=simulated_evidence.evidence_id,
+            )
+        except DuplicateOperationIdError as dup_err:
+            if simulated_evidence.evidence_id in str(dup_err):
+                return LeaseOperationResult(
+                    outcome=LeaseOutcome.TAKEOVER_DENIED_UNSAFE,
+                    claim_key=key.canonical,
+                    owner_id=self._executor_id,
+                    operation_id=None,
+                    lease_branch=self._coordination_branch,
+                    lease_path=lease_path,
+                    existing_lease=rec,
+                    detail=str(dup_err),
+                    frozen=True,
+                    auto_retry_allowed=False,
+                    execution_triggered=False,
+                    formal_execution_authorized=False,
+                )
+            raise
+
+    def takeover_lease(
+        self,
+        task_id: str,
+        revision: int,
+        *,
+        expected_prior_owner: str,
+        expected_prior_epoch: int,
+        prior_status_evidence: SimulatedTakeoverEvidence | PriorHolderStatusCheck | None,
+        operation_id: str | None = None,
+        observed_branch_sha: str | None = None,
+    ) -> LeaseOperationResult:
+        """Wrapper delegating strictly to `takeover_lease_simulated` (raw booleans always rejected)."""
+        return self.takeover_lease_simulated(
+            task_id,
+            revision,
+            expected_prior_owner=expected_prior_owner,
+            expected_prior_epoch=expected_prior_epoch,
+            simulated_evidence=prior_status_evidence,
+            operation_id=operation_id,
+            observed_branch_sha=observed_branch_sha,
         )
 
     def verify_fenced_write_authority(
@@ -1552,7 +1903,7 @@ class IsolatedLeaseManager:
         fencing_token: int,
         ref: str | None = None,
     ) -> RecoveredLease:
-        """Verify holder owns an unexpired ACTIVE lease matching exact highest fencing_token."""
+        """Verify holder owns unexpired ACTIVE lease matching highest fencing_token & valid clock."""
         if type(fencing_token) is not int or fencing_token < 1:
             raise StaleFencingTokenError(f"Invalid fencing_token: {fencing_token!r}.")
         current = self.get_lease(task_id, revision, ref=ref)
@@ -1574,7 +1925,8 @@ class IsolatedLeaseManager:
             raise LeaseStateTransitionError(
                 f"Protected write rejected: lease status is '{rec.status}' (must be ACTIVE)."
             )
-        if self.evaluate_expiry(rec) is not LeaseExpiryState.VALID:
+        now_dt = self._assert_no_clock_rollback(rec, self._clock())
+        if self.evaluate_expiry(rec, now=now_dt) is not LeaseExpiryState.VALID:
             raise StaleFencingTokenError(
                 f"Protected write rejected: lease epoch={rec.epoch} expired at {rec.expires_at}."
             )
@@ -1589,22 +1941,55 @@ class IsolatedLeaseManager:
         artifact_path: str,
         content_bytes: bytes,
         operation_id: str | None = None,
+        observed_branch_sha: str | None = None,
     ) -> FencedWriteResult:
-        """Perform a harmless isolated artifact write fenced by authoritative lease token + HEAD CAS."""
+        """P0-01 & P1-03 Protected isolated artifact write with durable pre-send journal & freeze.
+
+        Guarantees:
+        - Enforces artifact path strictly inside `<artifact_directory>/<task_id>__rev<revision>/`
+          (blocking cross-task overwrite and out-of-bounds directory writes).
+        - Atomically checks unified per-task unresolved intents (claim/lease/artifact) AND
+          persists `PENDING_BEFORE_SEND` in durable journal BEFORE remote send.
+        - Re-verifies authoritative task version & claim record binding at exact CAS HEAD.
+        - Enforces fencing token, owner, ACTIVE status, clock monotonicity, and GraphQL CAS.
+        - Freezes ALL uncertain outcomes (timeout, network, 5xx, readback mismatch, post-conflict
+          query failure, unproven same-op-id) as `UNKNOWN_FROZEN` with `auto_retry_allowed=False`.
+        """
         key = ClaimKey(task_id, revision)
         norm_artifact = normalize_repo_path(artifact_path)
-        # Disallow overwriting claim, lease, or task files via fenced artifact write!
+        expected_prefix = self.artifact_prefix_for(key)
+        if not norm_artifact.startswith(expected_prefix):
+            raise TaskNamespaceViolationError(
+                f"Cross-task or out-of-bounds artifact write rejected: '{norm_artifact}' "
+                f"must reside strictly under task-bound directory '{expected_prefix}'."
+            )
         for protected_dir in (self._task_directory, self._claim_directory, self._lease_directory):
             if norm_artifact.startswith(protected_dir + "/"):
                 raise TaskNamespaceViolationError(
-                    f"Fenced artifact write cannot overwrite coordination directory '{protected_dir}/'."
+                    f"Fenced artifact write cannot target coordination directory '{protected_dir}/'."
                 )
         self._adapter.policy.assert_write_target(self._coordination_branch, norm_artifact)
 
-        head_sha = self._adapter.get_ref(self._coordination_branch).commit_sha
-        # Strictly verify fencing token against authoritative remote lease at head_sha
-        self.verify_fenced_write_authority(
+        # Unified pre-flight unresolved freeze check across claim/lease/artifact
+        self._assert_no_unresolved_journal_intents(key)
+
+        head_sha = (
+            observed_branch_sha
+            if observed_branch_sha is not None
+            else self._adapter.get_ref(self._coordination_branch).commit_sha
+        )
+        if not SHA40_PATTERN.fullmatch(head_sha):
+            raise TaskVersionConflictError("observed_branch_sha must be a 40-hex commit SHA.")
+
+        # Verify fencing token, owner, ACTIVE status, clock, and unexpired lease at head_sha
+        current_lease = self.verify_fenced_write_authority(
             task_id, revision, fencing_token=fencing_token, ref=head_sha
+        )
+        rec = current_lease.record
+
+        # P1-03: Re-verify authoritative task version & original claim record at exact CAS HEAD
+        self._verify_task_and_claim_binding_at_head(
+            rec, head_sha, allow_obsolete_revision=False
         )
 
         existing_sha: str | None = None
@@ -1614,29 +1999,231 @@ class IsolatedLeaseManager:
             existing_sha = None
 
         op_id = operation_id or generate_operation_id()
-        res = self._adapter.controlled_write_file(
-            branch=self._coordination_branch,
-            path=norm_artifact,
-            content_bytes=content_bytes,
-            commit_message=f"fenced(isolated): {key.canonical} token={fencing_token} by {self._executor_id}",
+        if not OPERATION_ID_PATTERN.fullmatch(op_id):
+            raise LeaseError(f"Invalid operation_id '{op_id}'.")
+
+        content_sha256 = compute_sha256(content_bytes)
+        now_iso = _format_utc(self._clock())
+        pending = PendingClaimAttempt(
+            operation_id=op_id,
+            claim_key=self._artifact_journal_key(key),
+            task_id=key.task_id,
+            revision=key.revision,
+            executor_id=self._executor_id,
+            claim_branch=self._coordination_branch,
+            claim_path=norm_artifact,
             expected_branch_sha=head_sha,
-            expected_file_sha=existing_sha,
-            operation_id=op_id,
-        )
-        return FencedWriteResult(
-            claim_key=key.canonical,
-            owner_id=self._executor_id,
+            payload_sha256=content_sha256,
+            created_at=now_iso,
+            state="PENDING_BEFORE_SEND",
+            op_scope="artifact",
+            epoch=rec.epoch,
             fencing_token=fencing_token,
-            artifact_path=norm_artifact,
-            commit_sha=res.commit_sha,
-            blob_sha=res.blob_sha,
-            operation_id=op_id,
+            task_commit_sha=rec.task_commit_sha,
+        )
+        # P0-01: Atomic single-lock check across claim/lease/artifact + durable pre-send record!
+        self._journal.check_and_record_pending(pending, enforce_unfrozen_key=True)
+
+        def _verify_saved(_intent: PendingWriteIntent) -> None:
+            if self._journal.get(op_id) is None:
+                raise ClaimJournalError(
+                    f"Pre-send invariant violated: artifact op '{op_id}' missing from journal."
+                )
+
+        try:
+            res = self._adapter.controlled_write_file(
+                branch=self._coordination_branch,
+                path=norm_artifact,
+                content_bytes=content_bytes,
+                commit_message=f"fenced(isolated): {key.canonical} token={fencing_token} by {self._executor_id}",
+                expected_branch_sha=head_sha,
+                expected_file_sha=existing_sha,
+                operation_id=op_id,
+                on_before_send=_verify_saved,
+            )
+            self._journal.update_state(op_id, "CLAIMED")
+            return FencedWriteResult(
+                outcome=LeaseOutcome.WRITTEN,
+                claim_key=key.canonical,
+                owner_id=self._executor_id,
+                fencing_token=fencing_token,
+                artifact_path=norm_artifact,
+                operation_id=op_id,
+                commit_sha=res.commit_sha,
+                blob_sha=res.blob_sha,
+                content_sha256=content_sha256,
+                detail="Protected isolated artifact write succeeded and read-back verified.",
+                frozen=False,
+                auto_retry_allowed=False,
+                execution_triggered=False,
+                formal_execution_authorized=False,
+            )
+        except GitHubConflictError as err:
+            try:
+                recon = self._adapter.reconcile_unknown_write(
+                    branch=self._coordination_branch,
+                    path=norm_artifact,
+                    expected_branch_sha=head_sha,
+                    expected_content_sha256=content_sha256,
+                    operation_id=op_id,
+                )
+            except Exception as q_err:
+                self._journal.update_state(op_id, "UNKNOWN_FROZEN", last_error=str(q_err))
+                return FencedWriteResult(
+                    outcome=LeaseOutcome.UNKNOWN_FROZEN,
+                    claim_key=key.canonical,
+                    owner_id=self._executor_id,
+                    fencing_token=fencing_token,
+                    artifact_path=norm_artifact,
+                    operation_id=op_id,
+                    detail=f"Post-conflict artifact query failed ({q_err}); frozen.",
+                    frozen=True,
+                    auto_retry_allowed=False,
+                    execution_triggered=False,
+                    formal_execution_authorized=False,
+                )
+
+            if recon.outcome == "APPLIED_VERIFIED_BY_OP_ID":
+                self._journal.update_state(op_id, "CLAIMED")
+                return FencedWriteResult(
+                    outcome=LeaseOutcome.VERIFIED_BY_OP_ID,
+                    claim_key=key.canonical,
+                    owner_id=self._executor_id,
+                    fencing_token=fencing_token,
+                    artifact_path=norm_artifact,
+                    operation_id=op_id,
+                    commit_sha=recon.matched_commit_sha,
+                    blob_sha=recon.remote_blob_sha,
+                    content_sha256=recon.remote_content_sha256,
+                    reconciliation=recon,
+                    detail="Verified artifact write via ancestor Operation-Id on conflict reread.",
+                    frozen=False,
+                    auto_retry_allowed=False,
+                    execution_triggered=False,
+                    formal_execution_authorized=False,
+                )
+            if recon.outcome in ("UNKNOWN_AMBIGUOUS_OP_ID", "UNKNOWN_IN_FLIGHT_OR_UNAPPLIED"):
+                self._journal.update_state(op_id, "UNKNOWN_FROZEN", last_error=recon.outcome)
+                return FencedWriteResult(
+                    outcome=LeaseOutcome.UNKNOWN_FROZEN,
+                    claim_key=key.canonical,
+                    owner_id=self._executor_id,
+                    fencing_token=fencing_token,
+                    artifact_path=norm_artifact,
+                    operation_id=op_id,
+                    reconciliation=recon,
+                    detail=f"Artifact conflict attribution unproven ({recon.outcome}); frozen.",
+                    frozen=True,
+                    auto_retry_allowed=False,
+                    execution_triggered=False,
+                    formal_execution_authorized=False,
+                )
+
+            self._journal.update_state(op_id, "CONFLICT", last_error=str(err))
+            return FencedWriteResult(
+                outcome=LeaseOutcome.CONFLICT_CAS,
+                claim_key=key.canonical,
+                owner_id=self._executor_id,
+                fencing_token=fencing_token,
+                artifact_path=norm_artifact,
+                operation_id=op_id,
+                commit_sha=recon.remote_branch_sha,
+                reconciliation=recon,
+                detail=f"Atomic CAS conflict on artifact write ({err}); no blind retry.",
+                frozen=False,
+                auto_retry_allowed=False,
+                execution_triggered=False,
+                formal_execution_authorized=False,
+            )
+        except (
+            GitHubTimeoutError,
+            GitHubNetworkError,
+            GitHubServerError,
+            GitHubReadbackMismatchError,
+            GitHubAdapterError,
+        ) as err:
+            self._journal.update_state(op_id, "UNKNOWN_FROZEN", last_error=str(err))
+            return FencedWriteResult(
+                outcome=LeaseOutcome.UNKNOWN_FROZEN,
+                claim_key=key.canonical,
+                owner_id=self._executor_id,
+                fencing_token=fencing_token,
+                artifact_path=norm_artifact,
+                operation_id=op_id,
+                detail=(
+                    f"Uncertain artifact write outcome ({type(err).__name__}: {err}); "
+                    f"frozen with operation_id='{op_id}'."
+                ),
+                frozen=True,
+                auto_retry_allowed=False,
+                execution_triggered=False,
+                formal_execution_authorized=False,
+            )
+
+    def reconcile_frozen_artifact_write(self, operation_id: str) -> FencedWriteResult:
+        """P0-01 & P1-04: Reconcile a frozen artifact write across bounded commit ancestry."""
+        attempt = self._journal.get(operation_id)
+        if attempt is None:
+            raise LeaseError(
+                f"No artifact write attempt found in journal for operation_id '{operation_id}'."
+            )
+        if attempt.op_scope != "artifact":
+            raise LeaseError(
+                f"Journal operation '{operation_id}' has scope '{attempt.op_scope}', not 'artifact'."
+            )
+        key = ClaimKey(attempt.task_id, attempt.revision)
+        rec = self._adapter.reconcile_unknown_write(
+            branch=attempt.claim_branch,
+            path=attempt.claim_path,
+            expected_branch_sha=attempt.expected_branch_sha,
+            expected_content_sha256=attempt.payload_sha256,
+            operation_id=attempt.operation_id,
+        )
+        token = attempt.fencing_token or attempt.epoch or 1
+
+        if rec.outcome == "APPLIED_VERIFIED_BY_OP_ID":
+            self._journal.update_state(operation_id, "CLAIMED")
+            return FencedWriteResult(
+                outcome=LeaseOutcome.VERIFIED_BY_OP_ID,
+                claim_key=key.canonical,
+                owner_id=attempt.executor_id,
+                fencing_token=token,
+                artifact_path=attempt.claim_path,
+                operation_id=attempt.operation_id,
+                commit_sha=rec.matched_commit_sha,
+                blob_sha=rec.remote_blob_sha,
+                content_sha256=rec.remote_content_sha256,
+                reconciliation=rec,
+                detail="Verified artifact write at matched commit via Operation-Id + parent + SHA-256.",
+                frozen=False,
+                auto_retry_allowed=False,
+                execution_triggered=False,
+                formal_execution_authorized=False,
+            )
+
+        if attempt.state == "PENDING_BEFORE_SEND":
+            self._journal.update_state(
+                operation_id,
+                "UNKNOWN_FROZEN",
+                last_error=f"Artifact reconciliation inconclusive ({rec.outcome})",
+            )
+        return FencedWriteResult(
+            outcome=LeaseOutcome.UNKNOWN_FROZEN,
+            claim_key=key.canonical,
+            owner_id=attempt.executor_id,
+            fencing_token=token,
+            artifact_path=attempt.claim_path,
+            operation_id=attempt.operation_id,
+            reconciliation=rec,
+            detail=f"Artifact write attribution unproven ({rec.outcome}); remains UNKNOWN_FROZEN.",
+            frozen=True,
+            auto_retry_allowed=False,
             execution_triggered=False,
             formal_execution_authorized=False,
         )
 
     def reconcile_frozen_lease(self, operation_id: str) -> LeaseOperationResult:
-        """Observe remote state for any unresolved lease intent without blind retries."""
+        """P1-04: Reconcile any unresolved lease intent across bounded commit ancestry."""
         attempt = self._journal.get(operation_id)
         if attempt is None:
             raise LeaseError(
@@ -1651,13 +2238,23 @@ class IsolatedLeaseManager:
             operation_id=attempt.operation_id,
         )
 
-        if rec.outcome == "APPLIED_VERIFIED_BY_OP_ID":
-            loaded = self.get_lease(attempt.task_id, attempt.revision, ref=rec.remote_branch_sha)
-            if loaded is None or loaded.record.operation_id != attempt.operation_id:
+        if rec.outcome == "APPLIED_VERIFIED_BY_OP_ID" and rec.matched_commit_sha is not None:
+            # Verify lease record at the EXACT matched commit (works even if a newer legitimate commit followed!)
+            loaded_at_matched = self.get_lease(
+                attempt.task_id, attempt.revision, ref=rec.matched_commit_sha
+            )
+            if (
+                loaded_at_matched is None
+                or loaded_at_matched.record.operation_id != attempt.operation_id
+            ):
                 raise LeaseRecordCorruptError(
-                    f"Reconciled commit matched op_id '{attempt.operation_id}' but lease record mismatches."
+                    f"Reconciled commit {rec.matched_commit_sha[:8]} matched op_id '{attempt.operation_id}' "
+                    "but lease record at that commit is missing or mismatched."
                 )
             self._journal.update_state(operation_id, "CLAIMED")
+            latest_loaded = self.get_lease(
+                attempt.task_id, attempt.revision, ref=rec.remote_branch_sha
+            )
             return LeaseOperationResult(
                 outcome=LeaseOutcome.VERIFIED_BY_OP_ID,
                 claim_key=key.canonical,
@@ -1665,19 +2262,18 @@ class IsolatedLeaseManager:
                 operation_id=attempt.operation_id,
                 lease_branch=attempt.claim_branch,
                 lease_path=attempt.claim_path,
-                lease_record=loaded.record,
-                existing_lease=loaded.record,
+                lease_record=loaded_at_matched.record,
+                existing_lease=latest_loaded.record if latest_loaded else loaded_at_matched.record,
                 lease_commit_sha=rec.matched_commit_sha,
-                lease_blob_sha=rec.remote_blob_sha,
+                lease_blob_sha=loaded_at_matched.blob_sha,
                 reconciliation=rec,
-                detail="Verified lease write via exact standalone Operation-Id + parent + SHA-256.",
+                detail="Verified lease write at exact matched commit via Operation-Id + parent + SHA-256.",
                 frozen=False,
                 auto_retry_allowed=False,
                 execution_triggered=False,
                 formal_execution_authorized=False,
             )
 
-        # Attribution unproven -> remain frozen (never mark lost/applied without proof!)
         if attempt.state == "PENDING_BEFORE_SEND":
             self._journal.update_state(
                 operation_id,

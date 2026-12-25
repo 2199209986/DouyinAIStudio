@@ -417,9 +417,18 @@ class PendingClaimAttempt:
     created_at: str
     state: str  # "PENDING_BEFORE_SEND" | "CLAIMED" | "LOST_RACE" | "CONFLICT" | "UNKNOWN_FROZEN"
     last_error: str = ""
+    op_scope: str = "claim"  # "claim" | "lease" | "artifact"
+    epoch: int | None = None
+    fencing_token: int | None = None
+    task_commit_sha: str | None = None
+    evidence_id: str | None = None
+
+    @property
+    def unified_task_key(self) -> str:
+        return f"{self.task_id}@r{self.revision}"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "operation_id": self.operation_id,
             "claim_key": self.claim_key,
             "task_id": self.task_id,
@@ -432,7 +441,17 @@ class PendingClaimAttempt:
             "created_at": self.created_at,
             "state": self.state,
             "last_error": self.last_error,
+            "op_scope": self.op_scope,
         }
+        if self.epoch is not None:
+            out["epoch"] = self.epoch
+        if self.fencing_token is not None:
+            out["fencing_token"] = self.fencing_token
+        if self.task_commit_sha is not None:
+            out["task_commit_sha"] = self.task_commit_sha
+        if self.evidence_id is not None:
+            out["evidence_id"] = self.evidence_id
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PendingClaimAttempt":
@@ -467,6 +486,23 @@ class PendingClaimAttempt:
             data["expected_branch_sha"]
         ):
             raise ClaimJournalCorruptError("Invalid expected_branch_sha in journal entry.")
+        op_scope = str(data.get("op_scope", "claim"))
+        if op_scope not in ("claim", "lease", "artifact"):
+            raise ClaimJournalCorruptError(f"Invalid op_scope in journal entry: {op_scope!r}")
+        epoch = data.get("epoch")
+        if epoch is not None and (type(epoch) is not int or epoch < 1):
+            raise ClaimJournalCorruptError("Invalid epoch in journal entry.")
+        fencing_token = data.get("fencing_token")
+        if fencing_token is not None and (type(fencing_token) is not int or fencing_token < 1):
+            raise ClaimJournalCorruptError("Invalid fencing_token in journal entry.")
+        task_commit_sha = data.get("task_commit_sha")
+        if task_commit_sha is not None and (
+            not isinstance(task_commit_sha, str) or not SHA40_PATTERN.fullmatch(task_commit_sha)
+        ):
+            raise ClaimJournalCorruptError("Invalid task_commit_sha in journal entry.")
+        evidence_id = data.get("evidence_id")
+        if evidence_id is not None and not isinstance(evidence_id, str):
+            raise ClaimJournalCorruptError("Invalid evidence_id in journal entry.")
         return cls(
             operation_id=data["operation_id"],
             claim_key=str(data["claim_key"]),
@@ -480,11 +516,31 @@ class PendingClaimAttempt:
             created_at=str(data["created_at"]),
             state=state,
             last_error=str(data.get("last_error", "")),
+            op_scope=op_scope,
+            epoch=epoch,
+            fencing_token=fencing_token,
+            task_commit_sha=task_commit_sha,
+            evidence_id=evidence_id,
         )
 
 
-def _compute_journal_checksum(attempts_map: Mapping[str, Any]) -> str:
-    canonical = json.dumps(attempts_map, ensure_ascii=False, sort_keys=True).encode("utf-8")
+def _normalize_unified_task_key(raw_key: str) -> str:
+    """Strip scope prefix (`lease::` / `artifact::`) to unify per-task freeze scope."""
+    for pref in ("lease::", "artifact::"):
+        if raw_key.startswith(pref):
+            return raw_key[len(pref) :]
+    return raw_key
+
+
+def _compute_journal_checksum(
+    attempts_map: Mapping[str, Any],
+    consumed_evidence: Mapping[str, Any] | None = None,
+) -> str:
+    if consumed_evidence:
+        body: Any = {"attempts": attempts_map, "consumed_evidence": consumed_evidence}
+    else:
+        body = attempts_map
+    canonical = json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
 
@@ -512,6 +568,7 @@ class ClaimAttemptJournal:
         self._lock_timeout = float(lock_timeout_seconds)
         self._thread_lock = threading.RLock()
         self._attempts: dict[str, PendingClaimAttempt] = {}
+        self._consumed_evidence: dict[str, str] = {}
         if self._journal_path is not None and self._journal_path.exists():
             with self._locked():
                 self._load_unlocked()
@@ -590,16 +647,18 @@ class ClaimAttemptJournal:
         allow_corrupt_lock: bool = False,
         current_hostname: str | None = None,
         pid_checker: Callable[[int], bool] | None = None,
+        on_before_rename_hook: Callable[[], None] | None = None,
     ) -> StaleLockRecoveryRecord:
-        """Auditably recover a crashed-process lockfile; NEVER blindly deletes live/foreign locks.
+        """Auditably & concurrency-safely recover a crashed-process lockfile (P1-04).
 
         Safety rules:
-        - Requires a non-empty `force_reason` for audit trail logging.
-        - Refuses removal if lockfile belongs to a different hostname (cannot prove PID dead).
-        - Refuses removal if the recorded local PID is still alive.
-        - Refuses removal of corrupt/unparseable lockfile unless `allow_corrupt_lock=True`.
-        - Appends an auditable JSON-line entry to `<journal_path>.lock_recovery.log` BEFORE
-          unlinking the confirmed-dead lockfile.
+        - Serializes concurrent `recover_stale_lock()` callers via a separate `<journal>.recovery.lock`.
+        - Never removes a lockfile if holder PID is alive or belongs to a foreign host.
+        - Re-verifies the exact `lock_token` immediately before atomically renaming `<journal>.lock`
+          to a unique quarantine filename; if the lockfile was already replaced by a new live lock,
+          aborts safely without touching the new lock!
+        - Writes an auditable recovery entry to `<journal_path>.lock_recovery.log` BEFORE deleting
+          the quarantined dead lockfile.
         """
         if self._journal_path is None:
             raise ClaimJournalError("In-memory journal has no lockfile to recover.")
@@ -609,86 +668,158 @@ class ClaimAttemptJournal:
             )
 
         lock_file = Path(f"{self._journal_path}.lock")
+        recovery_lock = Path(f"{self._journal_path}.recovery.lock")
         audit_log = Path(f"{self._journal_path}.lock_recovery.log")
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if not lock_file.exists():
-            return StaleLockRecoveryRecord(
+
+        # Serialize concurrent recovery attempts with a dedicated short-lived recovery lock
+        recovery_lock.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self._lock_timeout
+        rfd: int | None = None
+        while True:
+            try:
+                rfd = os.open(
+                    str(recovery_lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                )
+                os.write(rfd, f"recovery_pid={os.getpid()}\n".encode("ascii"))
+                os.close(rfd)
+                rfd = None
+                break
+            except FileExistsError:
+                if time.monotonic() >= deadline:
+                    raise ClaimJournalLockError(
+                        f"Timed out acquiring recovery mutex '{recovery_lock.name}'."
+                    )
+                time.sleep(0.02)
+
+        try:
+            if not lock_file.exists():
+                return StaleLockRecoveryRecord(
+                    lock_path=lock_file.name,
+                    recovered=False,
+                    dead_pid=None,
+                    lock_hostname=None,
+                    lock_token=None,
+                    force_reason=force_reason.strip(),
+                    recovered_at=now_iso,
+                    audit_log_path=audit_log.name,
+                )
+
+            local_host = current_hostname or socket.gethostname()
+            check_alive = pid_checker or _is_local_pid_alive
+            raw_content = lock_file.read_text(encoding="utf-8", errors="replace")
+
+            dead_pid: int | None = None
+            lock_host: str | None = None
+            lock_token: str | None = None
+
+            try:
+                meta = json.loads(raw_content)
+                if not isinstance(meta, dict) or "pid" not in meta or "hostname" not in meta:
+                    raise ValueError("Missing pid/hostname in lockfile metadata")
+                dead_pid = meta["pid"]
+                lock_host = str(meta["hostname"])
+                lock_token = str(meta.get("token", ""))
+                if type(dead_pid) is not int or dead_pid <= 0:
+                    raise ValueError("Invalid PID in lockfile metadata")
+            except Exception as err:
+                if not allow_corrupt_lock:
+                    raise ClaimJournalLockError(
+                        f"Lockfile '{lock_file.name}' metadata is corrupt ({err}); "
+                        "refusing blind deletion without explicit allow_corrupt_lock=True."
+                    ) from err
+            else:
+                if lock_host != local_host:
+                    raise ClaimJournalLockError(
+                        f"Lockfile '{lock_file.name}' belongs to foreign host '{lock_host}' "
+                        f"(local='{local_host}'); cannot verify liveness — refusing removal."
+                    )
+                if check_alive(dead_pid):
+                    raise ClaimJournalLockError(
+                        f"Lockfile '{lock_file.name}' holder PID {dead_pid} is still alive; "
+                        "refusing unsafe lock removal."
+                    )
+
+            # Optional fault-injection hook to simulate a new live lock replacing the dead lock right before quarantine
+            if on_before_rename_hook is not None:
+                on_before_rename_hook()
+
+            # Re-verify lockfile still exists with the EXACT same content/token before quarantining!
+            if not lock_file.exists():
+                return StaleLockRecoveryRecord(
+                    lock_path=lock_file.name,
+                    recovered=False,
+                    dead_pid=dead_pid,
+                    lock_hostname=lock_host,
+                    lock_token=lock_token,
+                    force_reason=force_reason.strip(),
+                    recovered_at=now_iso,
+                    audit_log_path=audit_log.name,
+                )
+            current_raw = lock_file.read_text(encoding="utf-8", errors="replace")
+            if current_raw != raw_content:
+                # Lockfile changed concurrently (e.g., new live lock acquired) -> NEVER delete it!
+                raise ClaimJournalLockError(
+                    f"Lockfile '{lock_file.name}' changed concurrently during recovery; "
+                    "aborting to avoid deleting a newly acquired live lock."
+                )
+
+            # Atomically quarantine the confirmed-dead lockfile before unlinking
+            quarantine = Path(f"{self._journal_path}.lock.dead.{uuid.uuid4().hex[:8]}")
+            try:
+                os.rename(lock_file, quarantine)
+            except FileNotFoundError:
+                return StaleLockRecoveryRecord(
+                    lock_path=lock_file.name,
+                    recovered=False,
+                    dead_pid=dead_pid,
+                    lock_hostname=lock_host,
+                    lock_token=lock_token,
+                    force_reason=force_reason.strip(),
+                    recovered_at=now_iso,
+                    audit_log_path=audit_log.name,
+                )
+
+            record = StaleLockRecoveryRecord(
                 lock_path=lock_file.name,
-                recovered=False,
-                dead_pid=None,
-                lock_hostname=None,
-                lock_token=None,
+                recovered=True,
+                dead_pid=dead_pid,
+                lock_hostname=lock_host,
+                lock_token=lock_token,
                 force_reason=force_reason.strip(),
                 recovered_at=now_iso,
                 audit_log_path=audit_log.name,
             )
-
-        local_host = current_hostname or socket.gethostname()
-        check_alive = pid_checker or _is_local_pid_alive
-        raw_content = lock_file.read_text(encoding="utf-8", errors="replace")
-
-        dead_pid: int | None = None
-        lock_host: str | None = None
-        lock_token: str | None = None
-
-        try:
-            meta = json.loads(raw_content)
-            if not isinstance(meta, dict) or "pid" not in meta or "hostname" not in meta:
-                raise ValueError("Missing pid/hostname in lockfile metadata")
-            dead_pid = meta["pid"]
-            lock_host = str(meta["hostname"])
-            lock_token = str(meta.get("token", ""))
-            if type(dead_pid) is not int or dead_pid <= 0:
-                raise ValueError("Invalid PID in lockfile metadata")
-        except Exception as err:
-            if not allow_corrupt_lock:
-                raise ClaimJournalLockError(
-                    f"Lockfile '{lock_file.name}' metadata is corrupt ({err}); "
-                    "refusing blind deletion without explicit allow_corrupt_lock=True."
-                ) from err
-        else:
-            if lock_host != local_host:
-                raise ClaimJournalLockError(
-                    f"Lockfile '{lock_file.name}' belongs to foreign host '{lock_host}' "
-                    f"(local='{local_host}'); cannot verify liveness — refusing removal."
+            audit_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(audit_log, "a", encoding="utf-8") as af:
+                af.write(
+                    json.dumps(
+                        {
+                            "lock_path": record.lock_path,
+                            "dead_pid": record.dead_pid,
+                            "lock_hostname": record.lock_hostname,
+                            "lock_token": record.lock_token,
+                            "force_reason": record.force_reason,
+                            "recovered_at": record.recovered_at,
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
                 )
-            if check_alive(dead_pid):
-                raise ClaimJournalLockError(
-                    f"Lockfile '{lock_file.name}' holder PID {dead_pid} is still alive; "
-                    "refusing unsafe lock removal."
-                )
-
-        record = StaleLockRecoveryRecord(
-            lock_path=lock_file.name,
-            recovered=True,
-            dead_pid=dead_pid,
-            lock_hostname=lock_host,
-            lock_token=lock_token,
-            force_reason=force_reason.strip(),
-            recovered_at=now_iso,
-            audit_log_path=audit_log.name,
-        )
-        # Write auditable recovery record BEFORE unlinking dead lockfile
-        audit_log.parent.mkdir(parents=True, exist_ok=True)
-        with open(audit_log, "a", encoding="utf-8") as af:
-            af.write(
-                json.dumps(
-                    {
-                        "lock_path": record.lock_path,
-                        "dead_pid": record.dead_pid,
-                        "lock_hostname": record.lock_hostname,
-                        "lock_token": record.lock_token,
-                        "force_reason": record.force_reason,
-                        "recovered_at": record.recovered_at,
-                    },
-                    sort_keys=True,
-                )
-                + "\n"
-            )
-            af.flush()
-            os.fsync(af.fileno())
-        lock_file.unlink(missing_ok=True)
-        return record
+                af.flush()
+                os.fsync(af.fileno())
+            quarantine.unlink(missing_ok=True)
+            return record
+        finally:
+            if rfd is not None:
+                try:
+                    os.close(rfd)
+                except OSError:
+                    pass
+            try:
+                recovery_lock.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _load_unlocked(self) -> None:
         assert self._journal_path is not None
@@ -713,7 +844,10 @@ class ClaimAttemptJournal:
         if parsed["schema_version"] != "1.0" or not isinstance(parsed["attempts"], dict):
             raise ClaimJournalCorruptError("Unsupported claim journal envelope format.")
 
-        expected_sum = _compute_journal_checksum(parsed["attempts"])
+        consumed_raw = parsed.get("consumed_evidence")
+        if consumed_raw is not None and not isinstance(consumed_raw, dict):
+            raise ClaimJournalCorruptError("consumed_evidence in journal must be an object.")
+        expected_sum = _compute_journal_checksum(parsed["attempts"], consumed_raw)
         if parsed["journal_sha256"] != expected_sum:
             raise ClaimJournalCorruptError(
                 "Claim journal SHA-256 integrity checksum mismatch (file truncated or tampered)."
@@ -730,6 +864,11 @@ class ClaimAttemptJournal:
                 )
             loaded[op_id] = entry
         self._attempts = loaded
+        self._consumed_evidence = (
+            {str(k): str(v) for k, v in consumed_raw.items()}
+            if consumed_raw is not None
+            else {}
+        )
 
     def _atomic_flush_unlocked(self) -> None:
         if self._journal_path is None:
@@ -738,11 +877,16 @@ class ClaimAttemptJournal:
         attempts_map = {
             op_id: a.to_dict() for op_id, a in sorted(self._attempts.items())
         }
-        envelope = {
+        consumed_map = dict(sorted(self._consumed_evidence.items()))
+        envelope: dict[str, Any] = {
             "schema_version": "1.0",
-            "journal_sha256": _compute_journal_checksum(attempts_map),
+            "journal_sha256": _compute_journal_checksum(
+                attempts_map, consumed_map if consumed_map else None
+            ),
             "attempts": attempts_map,
         }
+        if consumed_map:
+            envelope["consumed_evidence"] = consumed_map
         serialized = (
             json.dumps(envelope, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
@@ -774,13 +918,15 @@ class ClaimAttemptJournal:
         attempt: PendingClaimAttempt,
         *,
         enforce_unfrozen_key: bool = True,
+        consume_evidence_id: str | None = None,
     ) -> None:
-        """Atomically check unresolved intents for `claim_key` AND register `attempt` under ONE lock.
+        """Atomically check unified per-task unresolved intents AND register `attempt` under ONE lock.
 
-        Stage 5 Pre-Hardening (Items 1 & 2):
-        Closes the TOCTOU window between `has_frozen_attempt(claim_key)` and `record_new(attempt)`
-        across concurrent processes sharing `journal_path`, preventing two processes with different
-        `operation_id`s from both registering `PENDING_BEFORE_SEND` on the same `claim_key`.
+        DY-DEV-001-05-R1 P0-01 & P0-02 guarantees:
+        - Checks ALL unresolved (`PENDING_BEFORE_SEND` / `UNKNOWN_FROZEN`) intents across
+          claim, lease, AND artifact scopes sharing the same unified `(task_id, revision)` key.
+        - Atomically checks & records one-time `consume_evidence_id` to block evidence replay
+          across processes and restarts.
         """
         with self._locked():
             if self._journal_path is not None and self._journal_path.exists():
@@ -789,23 +935,39 @@ class ClaimAttemptJournal:
                 raise DuplicateOperationIdError(
                     f"Duplicate operation_id '{attempt.operation_id}' cannot overwrite existing journal history."
                 )
+            if consume_evidence_id is not None and consume_evidence_id in self._consumed_evidence:
+                raise DuplicateOperationIdError(
+                    f"Takeover evidence_id '{consume_evidence_id}' has already been consumed "
+                    f"by operation '{self._consumed_evidence[consume_evidence_id]}'; replay rejected."
+                )
             if enforce_unfrozen_key:
+                target_task_key = attempt.unified_task_key
                 for existing in self._attempts.values():
                     if (
-                        existing.claim_key == attempt.claim_key
+                        existing.unified_task_key == target_task_key
                         and existing.state in UNRESOLVED_FREEZING_STATES
                     ):
                         raise ClaimFrozenError(
-                            f"Claim key '{attempt.claim_key}' is atomically blocked by unresolved intent "
-                            f"(operation_id='{existing.operation_id}', state='{existing.state}'); "
-                            "cannot bypass freeze with a different operation_id."
+                            f"Task '{target_task_key}' is atomically blocked by unresolved "
+                            f"{existing.op_scope} intent (operation_id='{existing.operation_id}', "
+                            f"state='{existing.state}'); cannot start concurrent operation."
                         )
             self._attempts[attempt.operation_id] = attempt
+            if consume_evidence_id is not None:
+                self._consumed_evidence[consume_evidence_id] = attempt.operation_id
             try:
                 self._atomic_flush_unlocked()
             except Exception:
                 self._attempts.pop(attempt.operation_id, None)
+                if consume_evidence_id is not None:
+                    self._consumed_evidence.pop(consume_evidence_id, None)
                 raise
+
+    def is_evidence_consumed(self, evidence_id: str) -> bool:
+        with self._locked():
+            if self._journal_path is not None and self._journal_path.exists():
+                self._load_unlocked()
+            return evidence_id in self._consumed_evidence
 
     def update_state(
         self, operation_id: str, new_state: str, *, last_error: str = ""
@@ -838,6 +1000,11 @@ class ClaimAttemptJournal:
                 created_at=cur.created_at,
                 state=new_state,
                 last_error=last_error,
+                op_scope=cur.op_scope,
+                epoch=cur.epoch,
+                fencing_token=cur.fencing_token,
+                task_commit_sha=cur.task_commit_sha,
+                evidence_id=cur.evidence_id,
             )
             prev = cur
             self._attempts[operation_id] = updated
@@ -855,13 +1022,14 @@ class ClaimAttemptJournal:
             return self._attempts.get(operation_id)
 
     def has_frozen_attempt(self, claim_key: str) -> PendingClaimAttempt | None:
-        """Return any unresolved attempt (`PENDING_BEFORE_SEND` or `UNKNOWN_FROZEN`) blocking this key."""
+        """Return any unresolved attempt across claim/lease/artifact scopes for the same task key."""
+        target_task_key = _normalize_unified_task_key(claim_key)
         with self._locked():
             if self._journal_path is not None and self._journal_path.exists():
                 self._load_unlocked()
             for attempt in self._attempts.values():
                 if (
-                    attempt.claim_key == claim_key
+                    attempt.unified_task_key == target_task_key
                     and attempt.state in UNRESOLVED_FREEZING_STATES
                 ):
                     return attempt
