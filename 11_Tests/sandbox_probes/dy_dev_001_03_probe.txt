@@ -1,0 +1,3 @@
+DY-DEV-001-03 live controlled write verification probe.
+Branch: test/dy-auto-001-03-probe (isolated non-production sandbox).
+Status: harmless text verification only.
