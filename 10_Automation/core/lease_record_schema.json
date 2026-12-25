@@ -1,0 +1,231 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Isolated Task Lease Record (DY-DEV-001-05 V1.0)",
+  "description": "Strict Draft 2020-12 schema for Stage 5 isolated persistent lease records with monotonic fencing tokens and append-only audit trail.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "namespace": {
+      "const": "simulated"
+    },
+    "lease_id": {
+      "type": "string",
+      "pattern": "^lease-[A-Za-z0-9][A-Za-z0-9._-]{7,63}$"
+    },
+    "claim_key": {
+      "type": "string",
+      "pattern": "^(DY-(DEV|INIT|INFRA|OPS|TECH)-[0-9]{3}(-[0-9]{2})?|DY-WORK-[0-9]{4,})@r[1-9][0-9]*$"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^(DY-(DEV|INIT|INFRA|OPS|TECH)-[0-9]{3}(-[0-9]{2})?|DY-WORK-[0-9]{4,})$"
+    },
+    "task_kind": {
+      "enum": [
+        "engineering",
+        "work"
+      ]
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "task_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_commit_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "task_blob_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "task_content_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "claim_commit_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "claim_blob_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "owner_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$"
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "fencing_token": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "status": {
+      "enum": [
+        "ACTIVE",
+        "RELEASED",
+        "SUPERSEDED",
+        "FROZEN_UNKNOWN"
+      ]
+    },
+    "issued_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "last_heartbeat_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "heartbeat_interval_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "lease_ttl_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "operation_id": {
+      "type": "string",
+      "pattern": "^op-[A-Za-z0-9][A-Za-z0-9._-]{7,63}$"
+    },
+    "previous_lease_id": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^lease-[A-Za-z0-9][A-Za-z0-9._-]{7,63}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "previous_epoch": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "audit_trail": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "action": {
+            "enum": [
+              "CREATE",
+              "RENEW",
+              "RELEASE",
+              "TAKEOVER",
+              "FREEZE"
+            ]
+          },
+          "epoch": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "fencing_token": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "lease_id": {
+            "type": "string",
+            "pattern": "^lease-[A-Za-z0-9][A-Za-z0-9._-]{7,63}$"
+          },
+          "owner_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$"
+          },
+          "operation_id": {
+            "type": "string",
+            "pattern": "^op-[A-Za-z0-9][A-Za-z0-9._-]{7,63}$"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expected_head_oid": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{40}$"
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "seq",
+          "action",
+          "epoch",
+          "fencing_token",
+          "lease_id",
+          "owner_id",
+          "operation_id",
+          "timestamp",
+          "expected_head_oid",
+          "detail"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "formal_execution_authorized": {
+      "const": false
+    }
+  },
+  "required": [
+    "schema_version",
+    "namespace",
+    "lease_id",
+    "claim_key",
+    "repo",
+    "task_id",
+    "task_kind",
+    "revision",
+    "task_path",
+    "task_commit_sha",
+    "task_blob_sha",
+    "task_content_sha256",
+    "claim_commit_sha",
+    "claim_blob_sha",
+    "owner_id",
+    "epoch",
+    "fencing_token",
+    "status",
+    "issued_at",
+    "last_heartbeat_at",
+    "expires_at",
+    "heartbeat_interval_seconds",
+    "lease_ttl_seconds",
+    "operation_id",
+    "previous_lease_id",
+    "previous_epoch",
+    "audit_trail",
+    "formal_execution_authorized"
+  ],
+  "additionalProperties": false
+}

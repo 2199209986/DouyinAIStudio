@@ -41,10 +41,13 @@ Stage 4 Hard Stop-Gate:
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
 import re
+import socket
+import sys
 import threading
 import time
 import uuid
@@ -53,14 +56,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from jsonschema import Draft202012Validator
 
 from adapters.github_adapter import (
     OPERATION_ID_PATTERN,
     SHA40_PATTERN,
-    GhCliApiTransport,
     GitHubAdapter,
     GitHubAdapterError,
     GitHubConflictError,
@@ -71,7 +73,6 @@ from adapters.github_adapter import (
     GitHubTimeoutError,
     PendingWriteIntent,
     UnknownWriteReconciliation,
-    UrllibHttpTransport,
     compute_sha256,
     generate_operation_id,
     normalize_repo_path,
@@ -87,10 +88,12 @@ from .task_manager import (
     CandidateTaskType,
     TaskManager,
     TaskNamespace,
+    TaskNamespaceViolationError,
     TaskVersionConflictError,
 )
 
 STAGE_4_ISOLATED_CLAIM_ONLY: bool = True
+DEFAULT_AUTHORITATIVE_SIMULATED_TASK_DIR: str = "11_Tests/sandbox_tasks"
 EXECUTOR_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
 CLAIM_FILENAME_SUFFIX = ".claim.json"
 
@@ -133,12 +136,61 @@ class ClaimJournalError(RuntimeError):
     """Base error for durable claim attempt journal failures."""
 
 
+class ClaimJournalLockError(ClaimJournalError):
+    """Raised when a journal lockfile is held or abandoned and cannot be safely acquired."""
+
+
 class ClaimJournalCorruptError(ClaimJournalError):
     """Raised when a persisted journal file is truncated, corrupt, or fails checksum verification."""
 
 
 class DuplicateOperationIdError(ClaimJournalError):
     """Raised when attempting to reuse or overwrite an existing operation_id in the journal."""
+
+
+@dataclass(frozen=True)
+class StaleLockRecoveryRecord:
+    """Auditable record created whenever a confirmed-dead process lockfile is recovered."""
+
+    lock_path: str
+    recovered: bool
+    dead_pid: int | None
+    lock_hostname: str | None
+    lock_token: str | None
+    force_reason: str
+    recovered_at: str
+    audit_log_path: str
+
+
+def _is_local_pid_alive(pid: int) -> bool:
+    """Safely check whether a local OS process ID is still alive (Windows & POSIX)."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            err = ctypes.get_last_error()
+            # ERROR_ACCESS_DENIED (5) means process exists under another privilege
+            return err == 5
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 class ClaimOutcome(str, Enum):
@@ -481,6 +533,7 @@ class ClaimAttemptJournal:
             self._journal_path.parent.mkdir(parents=True, exist_ok=True)
             lock_file = Path(f"{self._journal_path}.lock")
             deadline = time.monotonic() + self._lock_timeout
+            lock_token = uuid.uuid4().hex
             fd: int | None = None
             while True:
                 try:
@@ -488,14 +541,29 @@ class ClaimAttemptJournal:
                         str(lock_file),
                         os.O_CREAT | os.O_EXCL | os.O_WRONLY,
                     )
-                    os.write(fd, f"pid={os.getpid()}\n".encode("ascii"))
+                    lock_meta = json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "hostname": socket.gethostname(),
+                            "acquired_at": datetime.now(timezone.utc).strftime(
+                                "%Y-%m-%dT%H:%M:%SZ"
+                            ),
+                            "token": lock_token,
+                        },
+                        sort_keys=True,
+                    ).encode("utf-8")
+                    os.write(fd, lock_meta)
+                    os.fsync(fd)
                     os.close(fd)
                     fd = None
                     break
                 except FileExistsError:
                     if time.monotonic() >= deadline:
-                        raise ClaimJournalError(
-                            f"Timed out acquiring journal lock '{lock_file.name}' after {self._lock_timeout}s."
+                        # NEVER blindly delete an existing lockfile! Block safely with diagnostics.
+                        raise ClaimJournalLockError(
+                            f"Timed out acquiring journal lock '{lock_file.name}' after "
+                            f"{self._lock_timeout}s; refusing blind lock deletion. "
+                            "Inspect process liveness or run explicit recover_stale_lock()."
                         )
                     time.sleep(0.02)
             try:
@@ -506,10 +574,121 @@ class ClaimAttemptJournal:
                         os.close(fd)
                     except OSError:
                         pass
+                # Only remove the lockfile if we still own the exact lock_token
                 try:
-                    lock_file.unlink(missing_ok=True)
+                    if lock_file.exists():
+                        cur_raw = lock_file.read_text(encoding="utf-8")
+                        if lock_token in cur_raw:
+                            lock_file.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    def recover_stale_lock(
+        self,
+        *,
+        force_reason: str,
+        allow_corrupt_lock: bool = False,
+        current_hostname: str | None = None,
+        pid_checker: Callable[[int], bool] | None = None,
+    ) -> StaleLockRecoveryRecord:
+        """Auditably recover a crashed-process lockfile; NEVER blindly deletes live/foreign locks.
+
+        Safety rules:
+        - Requires a non-empty `force_reason` for audit trail logging.
+        - Refuses removal if lockfile belongs to a different hostname (cannot prove PID dead).
+        - Refuses removal if the recorded local PID is still alive.
+        - Refuses removal of corrupt/unparseable lockfile unless `allow_corrupt_lock=True`.
+        - Appends an auditable JSON-line entry to `<journal_path>.lock_recovery.log` BEFORE
+          unlinking the confirmed-dead lockfile.
+        """
+        if self._journal_path is None:
+            raise ClaimJournalError("In-memory journal has no lockfile to recover.")
+        if not isinstance(force_reason, str) or not force_reason.strip():
+            raise ClaimJournalLockError(
+                "recover_stale_lock requires a non-empty auditable force_reason."
+            )
+
+        lock_file = Path(f"{self._journal_path}.lock")
+        audit_log = Path(f"{self._journal_path}.lock_recovery.log")
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not lock_file.exists():
+            return StaleLockRecoveryRecord(
+                lock_path=lock_file.name,
+                recovered=False,
+                dead_pid=None,
+                lock_hostname=None,
+                lock_token=None,
+                force_reason=force_reason.strip(),
+                recovered_at=now_iso,
+                audit_log_path=audit_log.name,
+            )
+
+        local_host = current_hostname or socket.gethostname()
+        check_alive = pid_checker or _is_local_pid_alive
+        raw_content = lock_file.read_text(encoding="utf-8", errors="replace")
+
+        dead_pid: int | None = None
+        lock_host: str | None = None
+        lock_token: str | None = None
+
+        try:
+            meta = json.loads(raw_content)
+            if not isinstance(meta, dict) or "pid" not in meta or "hostname" not in meta:
+                raise ValueError("Missing pid/hostname in lockfile metadata")
+            dead_pid = meta["pid"]
+            lock_host = str(meta["hostname"])
+            lock_token = str(meta.get("token", ""))
+            if type(dead_pid) is not int or dead_pid <= 0:
+                raise ValueError("Invalid PID in lockfile metadata")
+        except Exception as err:
+            if not allow_corrupt_lock:
+                raise ClaimJournalLockError(
+                    f"Lockfile '{lock_file.name}' metadata is corrupt ({err}); "
+                    "refusing blind deletion without explicit allow_corrupt_lock=True."
+                ) from err
+        else:
+            if lock_host != local_host:
+                raise ClaimJournalLockError(
+                    f"Lockfile '{lock_file.name}' belongs to foreign host '{lock_host}' "
+                    f"(local='{local_host}'); cannot verify liveness — refusing removal."
+                )
+            if check_alive(dead_pid):
+                raise ClaimJournalLockError(
+                    f"Lockfile '{lock_file.name}' holder PID {dead_pid} is still alive; "
+                    "refusing unsafe lock removal."
+                )
+
+        record = StaleLockRecoveryRecord(
+            lock_path=lock_file.name,
+            recovered=True,
+            dead_pid=dead_pid,
+            lock_hostname=lock_host,
+            lock_token=lock_token,
+            force_reason=force_reason.strip(),
+            recovered_at=now_iso,
+            audit_log_path=audit_log.name,
+        )
+        # Write auditable recovery record BEFORE unlinking dead lockfile
+        audit_log.parent.mkdir(parents=True, exist_ok=True)
+        with open(audit_log, "a", encoding="utf-8") as af:
+            af.write(
+                json.dumps(
+                    {
+                        "lock_path": record.lock_path,
+                        "dead_pid": record.dead_pid,
+                        "lock_hostname": record.lock_hostname,
+                        "lock_token": record.lock_token,
+                        "force_reason": record.force_reason,
+                        "recovered_at": record.recovered_at,
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+            af.flush()
+            os.fsync(af.fileno())
+        lock_file.unlink(missing_ok=True)
+        return record
 
     def _load_unlocked(self) -> None:
         assert self._journal_path is not None
@@ -588,6 +767,21 @@ class ClaimAttemptJournal:
 
     def record_new(self, attempt: PendingClaimAttempt) -> None:
         """Persist a brand-new pre-request intent; strictly forbids overwriting existing operation_id."""
+        self.check_and_record_pending(attempt, enforce_unfrozen_key=False)
+
+    def check_and_record_pending(
+        self,
+        attempt: PendingClaimAttempt,
+        *,
+        enforce_unfrozen_key: bool = True,
+    ) -> None:
+        """Atomically check unresolved intents for `claim_key` AND register `attempt` under ONE lock.
+
+        Stage 5 Pre-Hardening (Items 1 & 2):
+        Closes the TOCTOU window between `has_frozen_attempt(claim_key)` and `record_new(attempt)`
+        across concurrent processes sharing `journal_path`, preventing two processes with different
+        `operation_id`s from both registering `PENDING_BEFORE_SEND` on the same `claim_key`.
+        """
         with self._locked():
             if self._journal_path is not None and self._journal_path.exists():
                 self._load_unlocked()
@@ -595,11 +789,21 @@ class ClaimAttemptJournal:
                 raise DuplicateOperationIdError(
                     f"Duplicate operation_id '{attempt.operation_id}' cannot overwrite existing journal history."
                 )
+            if enforce_unfrozen_key:
+                for existing in self._attempts.values():
+                    if (
+                        existing.claim_key == attempt.claim_key
+                        and existing.state in UNRESOLVED_FREEZING_STATES
+                    ):
+                        raise ClaimFrozenError(
+                            f"Claim key '{attempt.claim_key}' is atomically blocked by unresolved intent "
+                            f"(operation_id='{existing.operation_id}', state='{existing.state}'); "
+                            "cannot bypass freeze with a different operation_id."
+                        )
             self._attempts[attempt.operation_id] = attempt
             try:
                 self._atomic_flush_unlocked()
             except Exception:
-                # Roll back in-memory addition if durable write failed!
                 self._attempts.pop(attempt.operation_id, None)
                 raise
 
@@ -736,35 +940,51 @@ class IsolatedClaimManager:
                 f"TaskManager repo '{resolved_tm.repo_full_name}' mismatches adapter repo '{expected_repo}'."
             )
 
-        # P0-02: Real GitHub transports MUST use a durable file-backed ClaimAttemptJournal
-        is_real_transport = isinstance(
-            getattr(adapter, "_transport", None),
-            (GhCliApiTransport, UrllibHttpTransport),
-        )
+        # Stage 5 Pre-Hardening Item 9: Default-require durable journal for ALL non-mock transports
+        # (does NOT depend on recognizing only two concrete transport classes!).
+        transport = getattr(adapter, "_transport", None)
+        is_explicit_test_mock = bool(getattr(transport, "is_in_memory_test_mock", False) is True)
         must_be_durable = (
-            is_real_transport
+            (not is_explicit_test_mock)
             if require_durable_journal is None
             else bool(require_durable_journal)
         )
         resolved_journal = journal if journal is not None else ClaimAttemptJournal()
         if must_be_durable and not resolved_journal.is_durable:
             raise ClaimJournalError(
-                "Real GitHub claiming requires a durable file-backed ClaimAttemptJournal(journal_path=...); "
-                "in-memory journals are forbidden for live remote writes."
+                "Real or non-mock GitHub transports require a durable file-backed "
+                "ClaimAttemptJournal(journal_path=...); in-memory journals are forbidden."
+            )
+
+        # Stage 5 Pre-Hardening Items 7 & 8: Fixed authoritative task_directory, claim_directory,
+        # and coordination branch — NEVER derived dynamically from candidate paths!
+        fixed_task_dir = normalize_repo_path(
+            (
+                task_directory
+                if task_directory is not None
+                else DEFAULT_AUTHORITATIVE_SIMULATED_TASK_DIR
+            ).rstrip("/")
+        )
+        resolved_tm.assert_file_namespace(
+            f"{fixed_task_dir}/__scope_probe__.task.json", TaskNamespace.SIMULATED
+        )
+        if norm_dir == fixed_task_dir or norm_dir.startswith(fixed_task_dir + "/") or fixed_task_dir.startswith(norm_dir + "/"):
+            raise TaskNamespaceViolationError(
+                f"claim_directory '{norm_dir}' and authoritative task_directory '{fixed_task_dir}' must be disjoint."
             )
 
         self._adapter = adapter
         self._task_manager = resolved_tm
         self._claim_branch = claim_branch
         self._claim_directory = norm_dir
-        self._task_directory = (
-            normalize_repo_path(task_directory.rstrip("/"))
-            if task_directory is not None
-            else None
-        )
+        self._task_directory = fixed_task_dir
         self._executor_id = executor_id
         self._safety = resolved_safety
         self._journal = resolved_journal
+
+    @property
+    def task_directory(self) -> str:
+        return self._task_directory
 
     @property
     def repo_full_name(self) -> str:
@@ -849,6 +1069,13 @@ class IsolatedClaimManager:
         if reverified.task_id is None or reverified.revision is None:
             raise ClaimAuthorizationError("Re-verified candidate missing task_id or revision.")
 
+        # Stage 5 Pre-Hardening Items 7 & 8: Enforce candidate belongs strictly to FIXED authoritative task_directory
+        if not reverified.binding.task_path.startswith(self._task_directory + "/"):
+            raise TaskNamespaceViolationError(
+                f"Cross-directory bypass rejected: task '{reverified.binding.task_path}' "
+                f"is outside fixed authoritative task_directory '{self._task_directory}/'."
+            )
+
         return reverified, ClaimKey(reverified.task_id, reverified.revision)
 
     def get_existing_claim(
@@ -879,6 +1106,11 @@ class IsolatedClaimManager:
         if record.task_id != task_id or record.revision != revision:
             raise ClaimRecordCorruptError(
                 f"Claim file '{path}' contains mismatched key ({record.task_id}, rev {record.revision})."
+            )
+        if not record.task_path.startswith(self._task_directory + "/"):
+            raise ClaimRecordCorruptError(
+                f"Claim file '{path}' references task_path '{record.task_path}' outside "
+                f"fixed authoritative task_directory '{self._task_directory}/'."
             )
         return RecoveredClaim(
             path=path,
@@ -931,6 +1163,11 @@ class IsolatedClaimManager:
                 expected_filename=entry.name,
                 task_manager=self._task_manager,
             )
+            if not record.task_path.startswith(self._task_directory + "/"):
+                raise ClaimRecordCorruptError(
+                    f"Claim file '{entry.path}' references task_path '{record.task_path}' "
+                    f"outside fixed authoritative task_directory '{self._task_directory}/'."
+                )
             if record.claim_key in seen_keys:
                 raise ClaimRecordCorruptError(
                     f"Duplicate claim_key '{record.claim_key}' encountered during batch recovery."
@@ -1011,14 +1248,9 @@ class IsolatedClaimManager:
         else:
             expected_branch_sha = self._adapter.get_ref(self._claim_branch).commit_sha
 
-        # 3b. P1-03 Authoritative task directory version check bound to `expected_branch_sha`
-        derived_task_dir = (
-            self._task_directory
-            if self._task_directory is not None
-            else reverified.binding.task_path.rsplit("/", 1)[0]
-        )
+        # 3b. P1-03 + Stage 5 Pre-Hardening Item 7: Authoritative task directory is FIXED (never derived!)
         auth_ver = self._task_manager.verify_authoritative_task_version(
-            task_directory=derived_task_dir,
+            task_directory=self._task_directory,
             authority_commit_sha=expected_branch_sha,
             candidate=reverified,
         )
@@ -1138,8 +1370,8 @@ class IsolatedClaimManager:
             created_at=now_iso,
             state="PENDING_BEFORE_SEND",
         )
-        # Durable atomic record BEFORE send; raises DuplicateOperationIdError or ClaimJournalError on failure
-        self._journal.record_new(pending)
+        # Stage 5 Pre-Hardening Items 1 & 2: Atomic single-lock check-and-register BEFORE send!
+        self._journal.check_and_record_pending(pending, enforce_unfrozen_key=True)
 
         def _verify_persisted_before_send(_intent: PendingWriteIntent) -> None:
             if self._journal.get(op_id) is None:
@@ -1256,6 +1488,33 @@ class IsolatedClaimManager:
                             execution_triggered=False,
                             formal_execution_authorized=False,
                         )
+                    # Stage 5 Pre-Hardening Item 6: Same operation_id with insufficient attribution
+                    # evidence MUST remain UNKNOWN_FROZEN (NEVER mark LOST_RACE!).
+                    self._journal.update_state(
+                        op_id,
+                        "UNKNOWN_FROZEN",
+                        last_error=f"Same operation_id unproven on post-conflict reread ({rec.outcome})",
+                    )
+                    return ClaimAttemptResult(
+                        outcome=ClaimOutcome.UNKNOWN_FROZEN,
+                        claim_key=key.canonical,
+                        executor_id=self._executor_id,
+                        operation_id=op_id,
+                        claim_branch=self._claim_branch,
+                        claim_path=claim_path,
+                        existing_claim=reread.record,
+                        claim_commit_sha=latest_head,
+                        claim_blob_sha=reread.blob_sha,
+                        reconciliation=rec,
+                        detail=(
+                            f"Remote claim carries same operation_id='{op_id}' but attribution "
+                            f"is unproven ({rec.outcome}); keeping UNKNOWN_FROZEN (not LOST_RACE)."
+                        ),
+                        frozen=True,
+                        auto_retry_allowed=False,
+                        execution_triggered=False,
+                        formal_execution_authorized=False,
+                    )
                 self._journal.update_state(op_id, "LOST_RACE")
                 return ClaimAttemptResult(
                     outcome=ClaimOutcome.LOST_RACE_ALREADY_CLAIMED,

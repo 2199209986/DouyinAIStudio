@@ -1,0 +1,904 @@
+"""Stage 5 Pre-Hardening & Persistent Lease Concurrency Control Tests (DY-DEV-001-05 V1.0).
+
+Covers:
+- Pre-hardening:
+  1. Real dual-process OS race sharing one durable journal with different operation_ids.
+  2. Crashed stale lockfile safe blocking (no blind delete) + auditable recovery.
+  3. Same operation_id with unproven attribution staying UNKNOWN_FROZEN (never LOST_RACE).
+  4. Fixed authoritative task_directory blocking cross-directory bypass + arbitrary custom
+     non-mock transport requiring durable journal by default.
+- Stage 5 Lease System:
+  5. Lease creation (bound to claim commit without overwriting claim), renewal, safe release,
+     and duplicate release rejection.
+  6. Renewal CAS conflict handling (no overwrite, no blind retry).
+  7. Expiry boundary, clock-skew safety margin (60s heartbeat / 300s TTL / 30s skew margin),
+     and backward NTP clock drift monotonicity.
+  8. Unsafe takeover denial (time-only, unconfirmed halt, unresolved ops, frozen journal).
+  9. Safe takeover, monotonic Fencing Token increment, and partitioned zombie holder fenced out.
+  10. Unknown commit timeout freeze, restart recovery, and explicit Operation-Id reconciliation.
+  11. Corrupt/forged lease record fail-closed validation and post-restart recovery.
+  12. Stage 5 stop-gate invariants (no GPT/AG auto-call, Worker, scheduler, or publishing).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+import pytest
+
+from adapters.github_adapter import (
+    GitHubAdapter,
+    GitHubScopePolicy,
+    GitHubTimeoutError,
+    HttpResponse,
+    compute_git_blob_sha,
+    compute_sha256,
+)
+from core.claim_manager import (
+    ClaimAttemptJournal,
+    ClaimFrozenError,
+    ClaimJournalError,
+    ClaimJournalLockError,
+    ClaimOutcome,
+    IsolatedClaimManager,
+    PendingClaimAttempt,
+)
+from core.lease_manager import (
+    CANDIDATE_CLOCK_SKEW_MARGIN_SECONDS,
+    CANDIDATE_HEARTBEAT_INTERVAL_SECONDS,
+    CANDIDATE_LEASE_TTL_SECONDS,
+    IsolatedLeaseManager,
+    LeaseExpiryState,
+    LeaseOutcome,
+    LeaseOwnershipError,
+    LeaseRecordCorruptError,
+    LeaseStateTransitionError,
+    LeaseStatus,
+    PriorHolderStatusCheck,
+    StaleFencingTokenError,
+)
+from core.safety import PublishingDisabledError, RuntimeSafetyConfig
+from core.task_manager import (
+    TaskManager,
+    TaskNamespace,
+    TaskNamespaceViolationError,
+)
+from tests.test_task_and_claim_manager import (
+    ISOLATED_BRANCH,
+    SIM_CLAIM_DIR,
+    SIM_TASK_DIR,
+    InMemoryGitHubServer,
+    _make_adapter,
+    _valid_engineering_task,
+)
+
+SIM_LEASE_DIR = "11_Tests/sandbox_probes/dy_dev_001_05_leases"
+SIM_ARTIFACT_DIR = "11_Tests/sandbox_probes/dy_dev_001_05_artifacts"
+
+
+class MutableClock:
+    """Controllable simulated UTC clock for expiry boundary & clock-drift testing."""
+
+    def __init__(self, start: datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: int) -> datetime:
+        self.now = self.now + timedelta(seconds=seconds)
+        return self.now
+
+
+def _seed_task_and_claim(
+    server: InMemoryGitHubServer,
+    journal_path: Path,
+    *,
+    task_id: str = "DY-DEV-905-01",
+    revision: int = 1,
+    owner_id: str = "executor-alpha",
+) -> tuple[str, str]:
+    """Seed a simulated task JSON and atomically claim it; returns (task_commit, claim_commit)."""
+    t_bytes = _valid_engineering_task(task_id, revision=revision, status="PENDING")
+    task_commit = server.commit_files(
+        ISOLATED_BRANCH,
+        {f"{SIM_TASK_DIR}/{task_id}.task.json": t_bytes},
+    )
+    adapter = _make_adapter(server)
+    tm = TaskManager(adapter)
+    cand = tm.load_and_bind_task(
+        f"{SIM_TASK_DIR}/{task_id}.task.json",
+        commit_sha=task_commit,
+        namespace=TaskNamespace.SIMULATED,
+    )
+    cm = IsolatedClaimManager(
+        adapter,
+        claim_branch=ISOLATED_BRANCH,
+        claim_directory=SIM_CLAIM_DIR,
+        task_directory=SIM_TASK_DIR,
+        executor_id=owner_id,
+        journal=ClaimAttemptJournal(journal_path),
+    )
+    res = cm.claim_task(cand)
+    assert res.outcome is ClaimOutcome.CLAIMED
+    assert res.claim_commit_sha is not None
+    return task_commit, res.claim_commit_sha
+
+
+# =====================================================================
+# Pre-Hardening Tests (Items 1–10)
+# =====================================================================
+
+
+def test_pre_01_dual_process_shared_journal_race_blocks_different_op_ids(
+    tmp_path: Path,
+) -> None:
+    """Spawn two real OS processes racing on the same claim_key with DIFFERENT operation_ids."""
+    journal_file = tmp_path / "shared_dual_proc_journal.json"
+    go_flag = tmp_path / "go.flag"
+    auto_root = Path(__file__).resolve().parents[1]
+
+    worker_code = """
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from core.claim_manager import ClaimAttemptJournal, ClaimFrozenError, PendingClaimAttempt
+
+journal_path = Path(sys.argv[2])
+go_flag = Path(sys.argv[3])
+op_id = sys.argv[4]
+
+j = ClaimAttemptJournal(journal_path, lock_timeout_seconds=5.0)
+while not go_flag.exists():
+    time.sleep(0.005)
+
+attempt = PendingClaimAttempt(
+    operation_id=op_id,
+    claim_key="DY-DEV-905-99@r1",
+    task_id="DY-DEV-905-99",
+    revision=1,
+    executor_id=f"proc-{op_id[-4:]}",
+    claim_branch="test/dy-auto-001-03-probe",
+    claim_path="11_Tests/sandbox_probes/dy_dev_001_04_claims/DY-DEV-905-99__rev1.claim.json",
+    expected_branch_sha="a" * 40,
+    payload_sha256="b" * 64,
+    created_at="2026-12-25T05:00:00Z",
+    state="PENDING_BEFORE_SEND",
+)
+try:
+    j.check_and_record_pending(attempt, enforce_unfrozen_key=True)
+    print(json.dumps({"op_id": op_id, "result": "REGISTERED"}))
+except ClaimFrozenError as exc:
+    print(json.dumps({"op_id": op_id, "result": "BLOCKED_FROZEN", "err": str(exc)}))
+"""
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(auto_root), str(journal_file), str(go_flag), "op-dualproc-0001"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p2 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(auto_root), str(journal_file), str(go_flag), "op-dualproc-0002"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    time.sleep(0.2)
+    go_flag.write_text("GO", encoding="utf-8")
+
+    out1, err1 = p1.communicate(timeout=15)
+    out2, err2 = p2.communicate(timeout=15)
+    assert p1.returncode == 0, err1
+    assert p2.returncode == 0, err2
+
+    r1 = json.loads(out1.strip())
+    r2 = json.loads(out2.strip())
+    outcomes = sorted([r1["result"], r2["result"]])
+    assert outcomes == ["BLOCKED_FROZEN", "REGISTERED"]
+
+    # Durable journal MUST contain strictly ONE unresolved attempt
+    final_j = ClaimAttemptJournal(journal_file)
+    assert len(final_j.all_attempts()) == 1
+    assert len(final_j.list_unresolved_attempts()) == 1
+
+
+def test_pre_02_crashed_lockfile_blocks_blind_delete_and_recovers_auditably(
+    tmp_path: Path,
+) -> None:
+    journal_file = tmp_path / "lock_recovery_journal.json"
+    lock_file = Path(f"{journal_file}.lock")
+
+    # 1. Corrupt lockfile blocks normal lock acquisition (NEVER blindly deleted!)
+    lock_file.write_text("{corrupt lock", encoding="utf-8")
+    j = ClaimAttemptJournal(journal_file, lock_timeout_seconds=0.1)
+    with pytest.raises(ClaimJournalLockError, match="refusing blind lock deletion"):
+        j.all_attempts()
+    assert lock_file.exists()
+
+    # Refuses corrupt lock recovery unless allow_corrupt_lock=True
+    with pytest.raises(ClaimJournalLockError, match="allow_corrupt_lock=True"):
+        j.recover_stale_lock(force_reason="investigated crash")
+
+    # 2. Foreign-host lockfile MUST be refused (cannot verify remote PID liveness)
+    lock_file.write_text(
+        json.dumps({"pid": 999999, "hostname": "other-remote-host.invalid", "token": "tok-foreign"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ClaimJournalLockError, match="foreign host"):
+        j.recover_stale_lock(force_reason="attempt foreign recovery")
+    assert lock_file.exists()
+
+    # 3. Live local PID lockfile MUST be refused
+    lock_file.write_text(
+        json.dumps({"pid": os.getpid(), "hostname": socket.gethostname(), "token": "tok-alive"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ClaimJournalLockError, match="still alive"):
+        j.recover_stale_lock(force_reason="attempt live recovery")
+    assert lock_file.exists()
+
+    # 4. Confirmed-dead local PID recovers cleanly & writes auditable log BEFORE unlinking
+    lock_file.write_text(
+        json.dumps({"pid": 999991, "hostname": socket.gethostname(), "token": "tok-dead"}),
+        encoding="utf-8",
+    )
+    rec = j.recover_stale_lock(
+        force_reason="confirmed dead pid 999991 after crash",
+        pid_checker=lambda pid: False,
+    )
+    assert rec.recovered is True
+    assert rec.dead_pid == 999991
+    assert not lock_file.exists()
+    audit_log = Path(f"{journal_file}.lock_recovery.log")
+    assert audit_log.is_file()
+    audit_line = json.loads(audit_log.read_text(encoding="utf-8").strip())
+    assert audit_line["dead_pid"] == 999991
+    assert audit_line["lock_token"] == "tok-dead"
+    # Journal is operational again after auditable recovery
+    assert j.all_attempts() == ()
+
+
+def test_pre_03_same_op_id_unproven_stays_unknown_not_lost_race(tmp_path: Path) -> None:
+    server = InMemoryGitHubServer()
+    t_bytes = _valid_engineering_task("DY-DEV-905-03", revision=1)
+    h0 = server.commit_files(
+        ISOLATED_BRANCH,
+        {f"{SIM_TASK_DIR}/DY-DEV-905-03.task.json": t_bytes},
+    )
+    adapter = _make_adapter(server)
+    cand = TaskManager(adapter).load_and_bind_task(
+        f"{SIM_TASK_DIR}/DY-DEV-905-03.task.json", commit_sha=h0, namespace=TaskNamespace.SIMULATED
+    )
+
+    # Hook: commit lands with SAME operation_id in JSON body, BUT duplicate Operation-Id
+    # markers in commit message + return STALE_DATA so post-conflict reread sees same op_id
+    # with unproven attribution -> MUST stay UNKNOWN_FROZEN (NEVER LOST_RACE)!
+    def ambiguous_same_op_hook(
+        srv: InMemoryGitHubServer, gql_input: dict[str, Any]
+    ) -> HttpResponse:
+        add = gql_input["fileChanges"]["additions"][0]
+        body_op = gql_input["message"]["body"]
+        srv.commit_files(
+            ISOLATED_BRANCH,
+            {add["path"]: base64.b64decode(add["contents"])},
+            message=f"ambiguous\n\nOperation-Id: op-spoof-00000001\n{body_op}",
+        )
+        return InMemoryGitHubServer._json_resp(
+            200,
+            {"data": None, "errors": [{"type": "STALE_DATA", "message": "Expected branch to point to ..."}]},
+        )
+
+    server.gql_hook = ambiguous_same_op_hook
+    j = ClaimAttemptJournal(tmp_path / "ambig_journal.json")
+    cm = IsolatedClaimManager(
+        adapter,
+        claim_branch=ISOLATED_BRANCH,
+        claim_directory=SIM_CLAIM_DIR,
+        task_directory=SIM_TASK_DIR,
+        executor_id="executor-ambig",
+        journal=j,
+    )
+    res = cm.claim_task(cand, operation_id="op-same-unproven-001")
+    assert res.outcome is ClaimOutcome.UNKNOWN_FROZEN
+    assert res.frozen is True
+    assert j.get("op-same-unproven-001").state == "UNKNOWN_FROZEN"
+
+
+def test_pre_04_cross_directory_bypass_and_arbitrary_transport_durable_journal() -> None:
+    server = InMemoryGitHubServer()
+    alt_dir = "11_Tests/sandbox_probes/sneaky_alt_tasks"
+    h0 = server.commit_files(
+        ISOLATED_BRANCH,
+        {
+            f"{SIM_TASK_DIR}/DY-DEV-905-04_r2.task.json": _valid_engineering_task("DY-DEV-905-04", revision=2),
+            f"{alt_dir}/DY-DEV-905-04_r1.task.json": _valid_engineering_task("DY-DEV-905-04", revision=1),
+        },
+    )
+    adapter = _make_adapter(server)
+    alt_cand = TaskManager(adapter).load_and_bind_task(
+        f"{alt_dir}/DY-DEV-905-04_r1.task.json", commit_sha=h0, namespace=TaskNamespace.SIMULATED
+    )
+    cm = IsolatedClaimManager(
+        adapter,
+        claim_branch=ISOLATED_BRANCH,
+        claim_directory=SIM_CLAIM_DIR,
+        task_directory=SIM_TASK_DIR,
+        executor_id="executor-dir-check",
+    )
+    # Candidate from sneaky_alt_tasks MUST be rejected against fixed task_directory!
+    with pytest.raises(TaskNamespaceViolationError, match="Cross-directory bypass rejected"):
+        cm.claim_task(alt_cand)
+
+    # Any custom non-mock transport (not GhCli/Urllib!) MUST default-require durable journal
+    class CustomUnknownTransport:
+        def request(self, *args: Any, **kwargs: Any) -> HttpResponse:
+            return HttpResponse(status_code=500, headers={}, body=b"{}")
+
+    policy = GitHubScopePolicy(
+        owner="2199209986",
+        repo="DouyinAIStudio",
+        allowed_read_branches=frozenset({"main", ISOLATED_BRANCH}),
+        allowed_write_branches=frozenset({ISOLATED_BRANCH}),
+        allowed_read_prefixes=("04_Production_Tasks/", "11_Tests/"),
+        allowed_write_prefixes=("11_Tests/sandbox_probes/",),
+    )
+    custom_adapter = GitHubAdapter(policy, transport=CustomUnknownTransport())
+    with pytest.raises(ClaimJournalError, match="durable file-backed"):
+        IsolatedClaimManager(
+            custom_adapter,
+            claim_branch=ISOLATED_BRANCH,
+            claim_directory=SIM_CLAIM_DIR,
+            task_directory=SIM_TASK_DIR,
+            executor_id="executor-custom-t",
+        )
+    with pytest.raises(ClaimJournalError, match="durable file-backed"):
+        IsolatedLeaseManager(
+            custom_adapter,
+            coordination_branch=ISOLATED_BRANCH,
+            task_directory=SIM_TASK_DIR,
+            claim_directory=SIM_CLAIM_DIR,
+            lease_directory=SIM_LEASE_DIR,
+            executor_id="executor-custom-t",
+        )
+
+
+# =====================================================================
+# Stage 5 Lease Lifecycle, Fencing, Clock Skew, Partition & Recovery Tests
+# =====================================================================
+
+
+def test_lease_01_create_renew_release_preserves_claim_history(tmp_path: Path) -> None:
+    server = InMemoryGitHubServer()
+    j_path = tmp_path / "lease_01.json"
+    _, claim_commit = _seed_task_and_claim(server, j_path, task_id="DY-DEV-905-10", owner_id="executor-alpha")
+    orig_claim_blob = compute_git_blob_sha(
+        server.snapshots[claim_commit][f"{SIM_CLAIM_DIR}/DY-DEV-905-10__rev1.claim.json"]
+    )
+
+    clock = MutableClock(datetime(2026, 12, 25, 5, 0, 0, tzinfo=timezone.utc))
+    lm = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-alpha",
+        journal=ClaimAttemptJournal(j_path),
+        clock=clock,
+    )
+
+    # 1. Create epoch-1 lease (candidate 60s heartbeat / 300s TTL)
+    res_create = lm.create_lease("DY-DEV-905-10", 1, claim_commit_sha=claim_commit)
+    assert res_create.outcome is LeaseOutcome.CREATED
+    assert res_create.lease_record is not None
+    assert res_create.lease_record.epoch == 1
+    assert res_create.lease_record.fencing_token == 1
+    assert res_create.lease_record.heartbeat_interval_seconds == CANDIDATE_HEARTBEAT_INTERVAL_SECONDS
+    assert res_create.lease_record.lease_ttl_seconds == CANDIDATE_LEASE_TTL_SECONDS
+    assert res_create.lease_record.claim_commit_sha == claim_commit
+    assert res_create.execution_triggered is False
+    assert res_create.formal_execution_authorized is False
+
+    # Duplicate create returns ALREADY_LEASED
+    res_dup_create = lm.create_lease("DY-DEV-905-10", 1, claim_commit_sha=claim_commit)
+    assert res_dup_create.outcome is LeaseOutcome.ALREADY_LEASED
+
+    # 2. Heartbeat renew at +60s
+    clock.advance(60)
+    res_renew = lm.renew_lease("DY-DEV-905-10", 1, expected_epoch=1)
+    assert res_renew.outcome is LeaseOutcome.RENEWED
+    assert res_renew.lease_record is not None
+    assert [e.action for e in res_renew.lease_record.audit_trail] == ["CREATE", "RENEW"]
+    assert res_renew.lease_record.expires_at == "2026-12-25T05:06:00Z"
+
+    # 3. Safe release at +120s
+    clock.advance(60)
+    res_rel = lm.release_lease("DY-DEV-905-10", 1, expected_epoch=1, reason="unit test done")
+    assert res_rel.outcome is LeaseOutcome.RELEASED
+    assert res_rel.lease_record is not None
+    assert res_rel.lease_record.status == LeaseStatus.RELEASED.value
+    assert [e.action for e in res_rel.lease_record.audit_trail] == ["CREATE", "RENEW", "RELEASE"]
+
+    # 4. Duplicate release MUST be rejected!
+    with pytest.raises(LeaseStateTransitionError, match="already in terminal"):
+        lm.release_lease("DY-DEV-905-10", 1, expected_epoch=1)
+
+    # 5. Original claim file MUST remain 100% untouched!
+    final_head = server.branches[ISOLATED_BRANCH]
+    assert (
+        compute_git_blob_sha(server.snapshots[final_head][f"{SIM_CLAIM_DIR}/DY-DEV-905-10__rev1.claim.json"])
+        == orig_claim_blob
+    )
+
+
+def test_lease_02_renewal_cas_conflict_no_overwrite(tmp_path: Path) -> None:
+    server = InMemoryGitHubServer()
+    j1 = tmp_path / "r_j1.json"
+    j2 = tmp_path / "r_j2.json"
+    _, claim_commit = _seed_task_and_claim(server, j1, task_id="DY-DEV-905-11", owner_id="executor-alpha")
+    clock = MutableClock(datetime(2026, 12, 25, 5, 0, 0, tzinfo=timezone.utc))
+
+    lm1 = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-alpha",
+        journal=ClaimAttemptJournal(j1),
+        clock=clock,
+    )
+    created = lm1.create_lease("DY-DEV-905-11", 1, claim_commit_sha=claim_commit)
+    h_lease = created.lease_commit_sha
+    assert h_lease is not None
+
+    clock.advance(60)
+    # First renewal advances branch HEAD
+    r1 = lm1.renew_lease("DY-DEV-905-11", 1, expected_epoch=1, observed_branch_sha=h_lease)
+    assert r1.outcome is LeaseOutcome.RENEWED
+    head_after_r1 = server.branches[ISOLATED_BRANCH]
+
+    # Competing stale-HEAD renewal from same owner hits CAS conflict without overwriting
+    lm2 = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-alpha",
+        journal=ClaimAttemptJournal(j2),
+        clock=clock,
+    )
+    r2 = lm2.renew_lease("DY-DEV-905-11", 1, expected_epoch=1, observed_branch_sha=h_lease)
+    assert r2.outcome is LeaseOutcome.CONFLICT_CAS
+    assert r2.auto_retry_allowed is False
+    assert server.branches[ISOLATED_BRANCH] == head_after_r1
+
+
+def test_lease_03_expiry_boundary_and_clock_drift_safety_margin(tmp_path: Path) -> None:
+    server = InMemoryGitHubServer()
+    j_a = tmp_path / "drift_a.json"
+    j_b = tmp_path / "drift_b.json"
+    _, claim_commit = _seed_task_and_claim(server, j_a, task_id="DY-DEV-905-12", owner_id="executor-alpha")
+
+    t0 = datetime(2026, 12, 25, 5, 0, 0, tzinfo=timezone.utc)
+    clock_a = MutableClock(t0)
+    clock_b = MutableClock(t0)
+
+    lm_a = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-alpha",
+        journal=ClaimAttemptJournal(j_a),
+        clock=clock_a,
+    )
+    lm_b = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-beta",
+        journal=ClaimAttemptJournal(j_b),
+        clock=clock_b,
+    )
+    res_c = lm_a.create_lease("DY-DEV-905-12", 1, claim_commit_sha=claim_commit)
+    lease = res_c.lease_record
+    assert lease is not None
+
+    # Backward clock drift (-45s) during valid renewal keeps timestamps strictly monotonic
+    clock_a.advance(-45)
+    res_drift_renew = lm_a.renew_lease("DY-DEV-905-12", 1, expected_epoch=1)
+    assert res_drift_renew.outcome is LeaseOutcome.RENEWED
+    assert res_drift_renew.lease_record is not None
+    assert res_drift_renew.lease_record.last_heartbeat_at >= lease.last_heartbeat_at
+    assert res_drift_renew.lease_record.expires_at > lease.expires_at
+    lease = res_drift_renew.lease_record
+
+    # Exact expiry boundary checks (TTL=300s + 1s bump = 05:05:01Z, skew margin=30s -> 05:05:31Z)
+    exp_dt = datetime.fromisoformat(lease.expires_at.replace("Z", "+00:00"))
+    assert lm_b.evaluate_expiry(lease, now=exp_dt - timedelta(seconds=1)) is LeaseExpiryState.VALID
+    assert lm_b.evaluate_expiry(lease, now=exp_dt) is LeaseExpiryState.EXPIRED_WITHIN_SKEW_MARGIN
+    assert (
+        lm_b.evaluate_expiry(
+            lease, now=exp_dt + timedelta(seconds=CANDIDATE_CLOCK_SKEW_MARGIN_SECONDS - 1)
+        )
+        is LeaseExpiryState.EXPIRED_WITHIN_SKEW_MARGIN
+    )
+    assert (
+        lm_b.evaluate_expiry(
+            lease, now=exp_dt + timedelta(seconds=CANDIDATE_CLOCK_SKEW_MARGIN_SECONDS)
+        )
+        is LeaseExpiryState.EXPIRED_PAST_SKEW_MARGIN
+    )
+
+    # Renewal at exact expiry boundary is rejected
+    clock_a.now = exp_dt
+    with pytest.raises(LeaseStateTransitionError, match="expired"):
+        lm_a.renew_lease("DY-DEV-905-12", 1, expected_epoch=1)
+
+    # Takeover inside clock-skew safety margin MUST be denied even with valid prior evidence!
+    clock_b.now = exp_dt + timedelta(seconds=CANDIDATE_CLOCK_SKEW_MARGIN_SECONDS - 1)
+    res_skew_denied = lm_b.takeover_lease(
+        "DY-DEV-905-12",
+        1,
+        expected_prior_owner="executor-alpha",
+        expected_prior_epoch=1,
+        prior_status_evidence=PriorHolderStatusCheck(
+            prior_owner_id="executor-alpha",
+            prior_epoch=1,
+            execution_halted_confirmed=True,
+            no_unresolved_operations_confirmed=True,
+            evidence_source="operator-check",
+        ),
+    )
+    assert res_skew_denied.outcome is LeaseOutcome.TAKEOVER_DENIED_UNSAFE
+    assert "EXPIRED_WITHIN_SKEW_MARGIN" in res_skew_denied.detail
+
+
+def test_lease_04_unsafe_takeover_denied_without_prior_status_or_with_unresolved_ops(
+    tmp_path: Path,
+) -> None:
+    server = InMemoryGitHubServer()
+    j_shared = tmp_path / "takeover_unsafe.json"
+    _, claim_commit = _seed_task_and_claim(server, j_shared, task_id="DY-DEV-905-13", owner_id="executor-alpha")
+
+    t0 = datetime(2026, 12, 25, 5, 0, 0, tzinfo=timezone.utc)
+    clock = MutableClock(t0)
+    lm_a = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-alpha",
+        journal=ClaimAttemptJournal(j_shared),
+        clock=clock,
+    )
+    lm_b = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-beta",
+        journal=ClaimAttemptJournal(j_shared),
+        clock=clock,
+    )
+    lm_a.create_lease("DY-DEV-905-13", 1, claim_commit_sha=claim_commit)
+    head_before = server.branches[ISOLATED_BRANCH]
+
+    # Advance well past TTL + skew margin (400s)
+    clock.advance(400)
+
+    # 1. Missing prior_status_evidence -> DENIED (cannot take over on time alone!)
+    d1 = lm_b.takeover_lease(
+        "DY-DEV-905-13", 1, expected_prior_owner="executor-alpha", expected_prior_epoch=1, prior_status_evidence=None
+    )
+    assert d1.outcome is LeaseOutcome.TAKEOVER_DENIED_UNSAFE
+    assert d1.frozen is True
+
+    # 2. Unconfirmed execution halt -> DENIED
+    d2 = lm_b.takeover_lease(
+        "DY-DEV-905-13",
+        1,
+        expected_prior_owner="executor-alpha",
+        expected_prior_epoch=1,
+        prior_status_evidence=PriorHolderStatusCheck(
+            prior_owner_id="executor-alpha",
+            prior_epoch=1,
+            execution_halted_confirmed=False,
+            no_unresolved_operations_confirmed=True,
+            evidence_source="heartbeat-missing-only",
+        ),
+    )
+    assert d2.outcome is LeaseOutcome.TAKEOVER_DENIED_UNSAFE
+    assert d2.frozen is True
+
+    # 3. Unconfirmed unresolved operations -> DENIED
+    d3 = lm_b.takeover_lease(
+        "DY-DEV-905-13",
+        1,
+        expected_prior_owner="executor-alpha",
+        expected_prior_epoch=1,
+        prior_status_evidence=PriorHolderStatusCheck(
+            prior_owner_id="executor-alpha",
+            prior_epoch=1,
+            execution_halted_confirmed=True,
+            no_unresolved_operations_confirmed=False,
+            evidence_source="unknown-inflight",
+        ),
+    )
+    assert d3.outcome is LeaseOutcome.TAKEOVER_DENIED_UNSAFE
+    assert server.branches[ISOLATED_BRANCH] == head_before
+
+    # 4. Unresolved local journal intent blocks takeover with ClaimFrozenError
+    j_obj = ClaimAttemptJournal(j_shared)
+    j_obj.check_and_record_pending(
+        PendingClaimAttempt(
+            operation_id="op-unresolved-lease-01",
+            claim_key="lease::DY-DEV-905-13@r1",
+            task_id="DY-DEV-905-13",
+            revision=1,
+            executor_id="executor-alpha",
+            claim_branch=ISOLATED_BRANCH,
+            claim_path=f"{SIM_LEASE_DIR}/DY-DEV-905-13__rev1.lease.json",
+            expected_branch_sha=head_before,
+            payload_sha256="c" * 64,
+            created_at="2026-12-25T05:01:00Z",
+            state="UNKNOWN_FROZEN",
+        )
+    )
+    with pytest.raises(ClaimFrozenError):
+        lm_b.takeover_lease(
+            "DY-DEV-905-13",
+            1,
+            expected_prior_owner="executor-alpha",
+            expected_prior_epoch=1,
+            prior_status_evidence=PriorHolderStatusCheck(
+                prior_owner_id="executor-alpha",
+                prior_epoch=1,
+                execution_halted_confirmed=True,
+                no_unresolved_operations_confirmed=True,
+                evidence_source="operator-audit",
+            ),
+        )
+
+
+def test_lease_05_safe_takeover_monotonic_token_and_zombie_holder_rejected(
+    tmp_path: Path,
+) -> None:
+    """Simulates network partition: holder A paused -> B takes over epoch 2 -> zombie A fenced out!"""
+    server = InMemoryGitHubServer()
+    j_a = tmp_path / "part_a.json"
+    j_b = tmp_path / "part_b.json"
+    _, claim_commit = _seed_task_and_claim(server, j_a, task_id="DY-DEV-905-14", owner_id="executor-alpha")
+
+    t0 = datetime(2026, 12, 25, 5, 0, 0, tzinfo=timezone.utc)
+    clock = MutableClock(t0)
+
+    lm_a = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-alpha",
+        journal=ClaimAttemptJournal(j_a),
+        clock=clock,
+    )
+    lm_b = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-beta",
+        journal=ClaimAttemptJournal(j_b),
+        clock=clock,
+    )
+
+    c1 = lm_a.create_lease("DY-DEV-905-14", 1, claim_commit_sha=claim_commit)
+    assert c1.lease_record is not None and c1.lease_record.fencing_token == 1
+
+    # Holder A performs fenced isolated write with valid token 1
+    w1 = lm_a.fenced_isolated_write(
+        "DY-DEV-905-14",
+        1,
+        fencing_token=1,
+        artifact_path=f"{SIM_ARTIFACT_DIR}/step1.txt",
+        content_bytes=b"epoch 1 harmless output\n",
+    )
+    assert w1.fencing_token == 1
+
+    # Network partition / pause: 360s elapses (> 300s TTL + 30s skew margin)
+    clock.advance(360)
+
+    # Holder B performs safe takeover with verified prior halt & zero unresolved ops
+    tk = lm_b.takeover_lease(
+        "DY-DEV-905-14",
+        1,
+        expected_prior_owner="executor-alpha",
+        expected_prior_epoch=1,
+        prior_status_evidence=PriorHolderStatusCheck(
+            prior_owner_id="executor-alpha",
+            prior_epoch=1,
+            execution_halted_confirmed=True,
+            no_unresolved_operations_confirmed=True,
+            evidence_source="confirmed-process-exit-and-audit",
+        ),
+    )
+    assert tk.outcome is LeaseOutcome.TAKEN_OVER
+    assert tk.lease_record is not None
+    assert tk.lease_record.epoch == 2
+    assert tk.lease_record.fencing_token == 2
+    assert tk.lease_record.previous_epoch == 1
+    assert tk.lease_record.previous_lease_id == c1.lease_record.lease_id
+    assert [e.action for e in tk.lease_record.audit_trail] == ["CREATE", "TAKEOVER"]
+
+    # Partition heals: ZOMBIE Holder A wakes up still holding stale fencing_token=1!
+    with pytest.raises(StaleFencingTokenError):
+        lm_a.renew_lease("DY-DEV-905-14", 1, expected_epoch=1)
+    with pytest.raises(StaleFencingTokenError):
+        lm_a.release_lease("DY-DEV-905-14", 1, expected_epoch=1)
+    with pytest.raises(StaleFencingTokenError):
+        lm_a.fenced_isolated_write(
+            "DY-DEV-905-14",
+            1,
+            fencing_token=1,
+            artifact_path=f"{SIM_ARTIFACT_DIR}/step1.txt",
+            content_bytes=b"ZOMBIE OVERWRITE ATTEMPT\n",
+        )
+    # Wrong owner presenting token 2 MUST also be rejected with LeaseOwnershipError!
+    with pytest.raises(LeaseOwnershipError):
+        lm_a.fenced_isolated_write(
+            "DY-DEV-905-14",
+            1,
+            fencing_token=2,
+            artifact_path=f"{SIM_ARTIFACT_DIR}/step1.txt",
+            content_bytes=b"IMPERSONATION ATTEMPT\n",
+        )
+
+    # New owner B with valid monotonic fencing_token=2 succeeds!
+    w2 = lm_b.fenced_isolated_write(
+        "DY-DEV-905-14",
+        1,
+        fencing_token=2,
+        artifact_path=f"{SIM_ARTIFACT_DIR}/step1.txt",
+        content_bytes=b"epoch 2 authoritative output\n",
+    )
+    assert w2.fencing_token == 2
+    assert w2.execution_triggered is False
+
+
+def test_lease_06_unknown_commit_freeze_restart_and_reconcile(tmp_path: Path) -> None:
+    server = InMemoryGitHubServer()
+    j_path = tmp_path / "lease_timeout.json"
+    _, claim_commit = _seed_task_and_claim(server, j_path, task_id="DY-DEV-905-15", owner_id="executor-alpha")
+    clock = MutableClock(datetime(2026, 12, 25, 5, 0, 0, tzinfo=timezone.utc))
+
+    lm = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-alpha",
+        journal=ClaimAttemptJournal(j_path),
+        clock=clock,
+    )
+    lm.create_lease("DY-DEV-905-15", 1, claim_commit_sha=claim_commit)
+    clock.advance(60)
+
+    # Commit succeeds on GitHub server, then client experiences network timeout!
+    def commit_then_timeout(srv: InMemoryGitHubServer, gql_input: dict[str, Any]) -> HttpResponse:
+        add = gql_input["fileChanges"]["additions"][0]
+        msg = f"{gql_input['message']['headline']}\n\n{gql_input['message']['body']}"
+        srv.commit_files(ISOLATED_BRANCH, {add["path"]: base64.b64decode(add["contents"])}, message=msg)
+        raise GitHubTimeoutError("Simulated timeout after server committed renewal")
+
+    server.gql_hook = commit_then_timeout
+    res_unk = lm.renew_lease("DY-DEV-905-15", 1, expected_epoch=1, operation_id="op-lease-unk-0001")
+    assert res_unk.outcome is LeaseOutcome.UNKNOWN_FROZEN
+    assert res_unk.frozen is True
+    assert res_unk.auto_retry_allowed is False
+
+    # Restart with fresh IsolatedLeaseManager reloading durable journal -> STILL FROZEN!
+    server.gql_hook = None
+    lm_restarted = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-alpha",
+        journal=ClaimAttemptJournal(j_path),
+        clock=clock,
+    )
+    with pytest.raises(ClaimFrozenError):
+        lm_restarted.renew_lease("DY-DEV-905-15", 1, expected_epoch=1)
+
+    # Reconcile proves exact standalone Operation-Id committed
+    rec = lm_restarted.reconcile_frozen_lease("op-lease-unk-0001")
+    assert rec.outcome is LeaseOutcome.VERIFIED_BY_OP_ID
+    assert rec.frozen is False
+    assert rec.lease_record is not None
+    assert rec.lease_record.operation_id == "op-lease-unk-0001"
+
+
+def test_lease_07_corrupt_lease_record_fail_closed_and_restart_recovery(
+    tmp_path: Path,
+) -> None:
+    server = InMemoryGitHubServer()
+    j_path = tmp_path / "lease_corrupt.json"
+    _, claim_commit = _seed_task_and_claim(server, j_path, task_id="DY-DEV-905-16", owner_id="executor-alpha")
+    clock = MutableClock(datetime(2026, 12, 25, 5, 0, 0, tzinfo=timezone.utc))
+
+    lm = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-alpha",
+        journal=ClaimAttemptJournal(j_path),
+        clock=clock,
+    )
+    res_c = lm.create_lease("DY-DEV-905-16", 1, claim_commit_sha=claim_commit)
+    assert res_c.lease_record is not None
+
+    # Clean restart recovers valid lease strictly
+    lm_clean = IsolatedLeaseManager(
+        _make_adapter(server),
+        coordination_branch=ISOLATED_BRANCH,
+        task_directory=SIM_TASK_DIR,
+        claim_directory=SIM_CLAIM_DIR,
+        lease_directory=SIM_LEASE_DIR,
+        executor_id="executor-audit",
+        journal=ClaimAttemptJournal(tmp_path / "audit_j.json"),
+        clock=clock,
+    )
+    recovered = lm_clean.recover_all_leases()
+    assert len(recovered) == 1
+    assert recovered[0].record.lease_id == res_c.lease_record.lease_id
+
+    # Inject a forged lease record with mismatched fencing_token != epoch -> fail closed!
+    bad_dict = json.loads(res_c.lease_record.to_json_bytes().decode("utf-8"))
+    bad_dict["fencing_token"] = 99
+    h_bad = server.commit_files(
+        ISOLATED_BRANCH,
+        {f"{SIM_LEASE_DIR}/DY-DEV-905-16__rev1.lease.json": json.dumps(bad_dict).encode("utf-8")},
+    )
+    with pytest.raises(LeaseRecordCorruptError, match="fencing_token"):
+        lm_clean.recover_all_leases(ref=h_bad)
+
+
+def test_lease_08_stage5_stop_gate_invariants() -> None:
+    cfg = RuntimeSafetyConfig()
+    assert cfg.production_enabled is False
+    assert cfg.review_enabled is False
+    assert cfg.publishing_enabled is False
+    assert cfg.analytics_enabled is False
+    with pytest.raises(PublishingDisabledError):
+        cfg.assert_publishing_allowed()
+
+    for forbidden_attr in (
+        "invoke_chatgpt",
+        "invoke_antigravity",
+        "start_worker",
+        "run_scheduler",
+        "publish_to_douyin",
+    ):
+        assert not hasattr(IsolatedLeaseManager, forbidden_attr)

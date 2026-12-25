@@ -118,6 +118,8 @@ def _valid_work_task(work_id: str = "DY-WORK-0001", revision: int = 1) -> bytes:
 class InMemoryGitHubServer:
     """Deterministic in-memory GitHub REST + Git Trees + GraphQL `createCommitOnBranch` mock."""
 
+    is_in_memory_test_mock: bool = True
+
     def __init__(self) -> None:
         self.branches: dict[str, str] = {}
         self.commits: dict[str, dict[str, Any]] = {}
