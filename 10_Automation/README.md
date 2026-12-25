@@ -1,24 +1,24 @@
 # 10_Automation
 
-抖音 AI 自动化底座核心目录（当前阶段：`DY-DEV-001-02 V1.0` — 任务协议兼容与状态机）。
+抖音 AI 自动化底座核心目录（当前已完成阶段：`DY-DEV-001-02-R1` 协议与状态机 + `DY-DEV-001-03` GitHub 通信模块）。
 
-## 当前已实现模块（仅限 Stage 2 授权范围）
+## 当前已实现模块（严格限定 Stage 2 & Stage 3 授权范围）
 
-- `core/safety.py`：运行安全开关容器（`production_enabled`、`review_enabled`、`publishing_enabled`、`analytics_enabled` 全部默认 `false`）与 Stage 2 发布硬锁。
-- `core/schema_validator.py`：JSON Schema Draft 2020-12 校验器（启用 `FormatChecker`），完整支持原六份作品 Schema V1.0 与新增独立工程任务 Schema（`00_Project_Management/Protocols/engineering-task.schema.json`），强制隔离 `work_id` 与 `task_id`，且显式区分“格式校验通过”与“业务授权”。
-- `core/state_machine.py`：规范化状态机、新旧协议只读兼容层、`REJECTED` 拒绝终态保护、返工版本递增与旧审核失效、模拟/正式审核命名空间隔离及默认拒绝发布门禁。
-- `COMPATIBILITY.md`：新旧协议兼容与状态机规则说明。
-- `requirements.txt`：Python 3.12 隔离环境锁定依赖（仅免费开源依赖 `jsonschema`、`pytest` 及标准校验子依赖）。
-- `config.example.json`：安全默认关闭示例配置。
-- `tests/`：`test_schema_validator.py` 与 `test_state_machine.py` 单元测试与旧 Schema 回归测试。
+- `core/safety.py`：四项运行安全开关严格布尔校验（默认全部 `false`）与发布硬锁。
+- `core/schema_validator.py`：JSON Schema Draft 2020-12 校验器（启用 `FormatChecker`），兼容原六份作品 Schema V1.0 与独立工程任务 Schema。
+- `core/state_machine.py`：规范化状态机、只读旧协议兼容层、本地角色权限矩阵、返工版本递增与旧审核失效、模拟/正式审核彻底隔离、阻塞可信上下文恢复及历史快照只读边界。
+- `adapters/github_adapter.py`：基于官方 GitHub REST API（`2022-11-28`）与零明文凭据暴露 `GhCliApiTransport` / 可注入 `UrllibHttpTransport` 的受控通信适配器（严格仓库/分支/路径范围控制、固定 commit 读取与 Git blob SHA 核验、`Link` 头分页、受控测试分支写入与写后强回读、超时未知状态先查后断、可信 GitHub 身份与仓库权限溯源默认拒绝边界）。
+- `COMPATIBILITY.md`、`requirements.txt`、`config.example.json`、`pytest.ini`。
+- `tests/`：`test_schema_validator.py`、`test_state_machine.py`、`test_github_adapter.py`（全量 57 项模拟单测与回归测试，零实时外网依赖）。
 
 ## 尚未授权/未实现模块（严禁越界）
 
-以下模块不在 `DY-DEV-001-02` 授权范围内，当前未开发：
-- GitHub 通信适配模块
-- 持久化租约管理器
-- Python Worker 与自动调度器
-- 外部事件触发与抖音真实发布接口
+以下模块不在 `DY-DEV-001-03` 授权范围内，当前未开发：
+- 持久化任务领取租约锁（`lease_manager.py`）
+- Python Worker 与任务执行器
+- 自动调度器与外部事件唤醒
+- 正式任务领取与远程审核认证接入
+- 抖音真实发布接口
 
 ## 本地隔离环境运行测试
 
@@ -27,6 +27,6 @@
 uv venv --python 3.12 10_Automation/.venv
 uv pip install --python 10_Automation/.venv/Scripts/python.exe -r 10_Automation/requirements.txt
 
-# 运行全量单元测试与旧协议回归测试
+# 运行全量模拟单元测试与 Stage 2 回归测试（57 项）
 10_Automation/.venv/Scripts/python.exe -m pytest -c 10_Automation/pytest.ini 10_Automation/tests -v
 ```
