@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from core.safety import RuntimeSafetyConfig
+from core.safety import RuntimeSafetyConfig, SafetyConfigError
 from core.schema_validator import (
     ALL_SCHEMA_NAMES,
     IdentifierIsolationError,
@@ -309,3 +309,40 @@ def test_config_example_has_all_four_safety_switches_false() -> None:
 def test_unknown_schema_name_raises(validator: ProtocolSchemaValidator) -> None:
     with pytest.raises(ProtocolValidationError):
         validator.validate("non-existent-schema", {})
+
+
+# === DY-DEV-001-02-R1 P0-01: Strict boolean safety config tests ===
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["false", "true", "0", "1", "", 0, 1, 1.0, None, [], {}],
+)
+def test_p0_01_safety_config_rejects_non_boolean_switch_values(bad_value: object) -> None:
+    with pytest.raises(SafetyConfigError):
+        RuntimeSafetyConfig.from_mapping({"publishing_enabled": bad_value})
+    with pytest.raises(SafetyConfigError):
+        RuntimeSafetyConfig.from_mapping(
+            {"safety_switches": {"production_enabled": bad_value}}
+        )
+    with pytest.raises(SafetyConfigError):
+        RuntimeSafetyConfig(publishing_enabled=bad_value)  # type: ignore[arg-type]
+
+
+def test_p0_01_safety_config_rejects_unknown_switches_and_defaults_missing_to_false() -> None:
+    # Missing switches strictly default to False
+    partial = RuntimeSafetyConfig.from_mapping({"safety_switches": {"review_enabled": False}})
+    assert partial.production_enabled is False
+    assert partial.review_enabled is False
+    assert partial.publishing_enabled is False
+    assert partial.analytics_enabled is False
+
+    # Unknown switch keys rejected (both top-level and nested safety_switches)
+    with pytest.raises(SafetyConfigError):
+        RuntimeSafetyConfig.from_mapping({"auto_publish": True})
+    with pytest.raises(SafetyConfigError):
+        RuntimeSafetyConfig.from_mapping({"safety_switches": {"unknown_flag": False}})
+    with pytest.raises(SafetyConfigError):
+        RuntimeSafetyConfig.from_mapping({"safety_switches": "false"})
+    with pytest.raises(SafetyConfigError):
+        RuntimeSafetyConfig.from_mapping("invalid")  # type: ignore[arg-type]
+

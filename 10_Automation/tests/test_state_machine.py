@@ -1,4 +1,4 @@
-"""Unit tests for TaskStateMachine, legacy compatibility, rework, and safety gates (DY-DEV-001-02 V1.0)."""
+"""Unit, negative, boundary, and recovery tests for TaskStateMachine (DY-DEV-001-02-R1 V1.0)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,11 @@ from core.safety import PublishingDisabledError, RuntimeSafetyConfig
 from core.schema_validator import IdentifierIsolationError
 from core.state_machine import (
     ActorRole,
+    BlockContext,
     CompatibilityError,
+    InstanceMode,
     InvalidTransitionError,
+    ReadOnlySnapshotError,
     ReviewDecision,
     ReviewNamespace,
     ReviewRecord,
@@ -19,6 +22,7 @@ from core.state_machine import (
     TaskStateMachine,
     TaskStatus,
     UnauthorizedActorError,
+    UnauthorizedStateConstructionError,
     map_legacy_review_decision,
     map_legacy_status,
 )
@@ -29,6 +33,11 @@ def _advance_to_review_pending(sm: TaskStateMachine) -> None:
     sm.transition(TaskStatus.PRODUCING, ActorRole.EXECUTOR, "start")
     sm.transition(TaskStatus.TECH_QA, ActorRole.EXECUTOR, "self-check")
     sm.transition(TaskStatus.REVIEW_PENDING, ActorRole.EXECUTOR, "submit")
+
+
+# =====================================================================
+# Preserved original 11 state-machine tests (hardened to R1 security)
+# =====================================================================
 
 
 def test_legacy_status_compatibility_mapping_is_readonly_and_no_authority() -> None:
@@ -67,6 +76,7 @@ def test_legacy_review_decision_mapping_includes_rejected() -> None:
 def test_work_task_accepts_legacy_ready_and_enforces_id_isolation() -> None:
     sm = TaskStateMachine("DY-WORK-0001", TaskKind.WORK, initial_status="READY", revision=1)
     assert sm.status == TaskStatus.PENDING
+    assert sm.mode == InstanceMode.LIVE_EXECUTABLE
 
     with pytest.raises(IdentifierIsolationError):
         TaskStateMachine("DY-DEV-001-02", TaskKind.WORK)
@@ -137,10 +147,14 @@ def test_blocked_recovery_only_returns_to_legal_prior_state() -> None:
     with pytest.raises(InvalidTransitionError):
         sm.transition(TaskStatus.APPROVED, ActorRole.OPERATIONS_REVIEWER)
     with pytest.raises(InvalidTransitionError):
-        sm.transition(TaskStatus.REVIEW_PENDING, ActorRole.EXECUTOR)
+        sm.transition(TaskStatus.REVIEW_PENDING, ActorRole.OPERATIONS_REVIEWER)
 
-    # Must resume prior legal state PRODUCING
-    sm.transition(TaskStatus.PRODUCING, ActorRole.EXECUTOR, "blocker resolved")
+    # Executor cannot unilaterally unblock (P0-03)
+    with pytest.raises(UnauthorizedActorError):
+        sm.transition(TaskStatus.PRODUCING, ActorRole.EXECUTOR, "unauthorized unblock")
+
+    # Operations reviewer resumes prior legal state PRODUCING
+    sm.transition(TaskStatus.PRODUCING, ActorRole.OPERATIONS_REVIEWER, "blocker resolved")
     assert sm.status == TaskStatus.PRODUCING
 
 
@@ -248,25 +262,51 @@ def test_simulated_review_strictly_isolated_from_formal_and_publishing() -> None
 
     sm = TaskStateMachine("DY-WORK-0001", TaskKind.WORK, initial_status="READY")
     _advance_to_review_pending(sm)
+    history_before = sm.history
 
+    # ALL simulated decisions (PASS/REVISE/REJECT/BLOCKED) rejected by apply_review() with zero mutation
+    for dec in (
+        ReviewDecision.PASS,
+        ReviewDecision.REVISE,
+        ReviewDecision.REJECT,
+        ReviewDecision.BLOCKED,
+    ):
+        sim_rec = ReviewRecord(
+            review_id=f"sim:{dec.value.lower()}-001",
+            task_id="DY-WORK-0001",
+            revision=1,
+            decision=dec,
+            reviewer_role=ActorRole.OPERATIONS_REVIEWER,
+            namespace=ReviewNamespace.SIMULATED,
+        )
+        with pytest.raises(SimulatedReviewIsolationError):
+            sm.apply_review(sim_rec)
+        assert sm.status == TaskStatus.REVIEW_PENDING
+        assert sm.current_valid_reviews() == ()
+        assert sm.invalidated_reviews == ()
+        assert sm.history == history_before
+        assert sm.has_valid_formal_approval() is False
+
+    # Pure side-effect-free simulation preview works without mutating formal state
     sim_pass = ReviewRecord(
-        review_id="sim:preview-001",
+        review_id="sim:preview-pass-001",
         task_id="DY-WORK-0001",
         revision=1,
         decision=ReviewDecision.PASS,
         reviewer_role=ActorRole.OPERATIONS_REVIEWER,
         namespace=ReviewNamespace.SIMULATED,
     )
-    # Default apply_review strictly rejects simulated PASS from granting APPROVED
-    with pytest.raises(SimulatedReviewIsolationError):
-        sm.apply_review(sim_pass)
+    preview = sm.simulate_review_preview(sim_pass)
+    assert preview.projected_status == TaskStatus.APPROVED
+    assert preview.current_formal_status == TaskStatus.REVIEW_PENDING
+    assert preview.formal_state_mutated is False
+    assert preview.grants_authority is False
+    assert preview.grants_publish_authority is False
+    # Formal state still untouched
     assert sm.status == TaskStatus.REVIEW_PENDING
-
-    # Even in explicit preview mode, simulated PASS NEVER counts as formal approval or publish auth
-    sm.apply_review(sim_pass, allow_simulated_state_preview=True)
-    assert sm.status == TaskStatus.APPROVED
+    assert sm.history == history_before
     assert sm.has_valid_formal_approval() is False
-    with pytest.raises(SimulatedReviewIsolationError):
+    with pytest.raises(InvalidTransitionError):
         sm.request_publish_readiness(ActorRole.OPERATIONS_REVIEWER)
 
 
@@ -323,3 +363,298 @@ def test_publishing_is_disabled_by_default_and_approved_not_publish_ready() -> N
     # Work task also cannot skip verified publishing by jumping APPROVED -> COMPLETED
     with pytest.raises(InvalidTransitionError):
         sm.transition(TaskStatus.COMPLETED, ActorRole.OPERATIONS_REVIEWER)
+
+
+# =====================================================================
+# DY-DEV-001-02-R1 Dedicated Negative, Boundary & Recovery Tests
+# =====================================================================
+
+
+def test_p0_02_formal_review_rejected_in_simulate_preview_and_simulated_never_mutates_history() -> None:
+    sm = TaskStateMachine("DY-DEV-001-02", TaskKind.ENGINEERING)
+    _advance_to_review_pending(sm)
+    formal_pass = ReviewRecord(
+        review_id="formal:not-sim",
+        task_id="DY-DEV-001-02",
+        revision=1,
+        decision=ReviewDecision.PASS,
+        reviewer_role=ActorRole.OPERATIONS_REVIEWER,
+        namespace=ReviewNamespace.FORMAL,
+    )
+    with pytest.raises(SimulatedReviewIsolationError):
+        sm.simulate_review_preview(formal_pass)
+
+    # Simulated REJECT / REVISE / BLOCKED preview never mutates formal REVIEW_PENDING state
+    for dec, expected in (
+        (ReviewDecision.REVISE, TaskStatus.REVISION_REQUIRED),
+        (ReviewDecision.REJECT, TaskStatus.REJECTED),
+        (ReviewDecision.BLOCKED, TaskStatus.BLOCKED),
+    ):
+        sim_rec = ReviewRecord(
+            review_id=f"sim:prev-{dec.value.lower()}",
+            task_id="DY-DEV-001-02",
+            revision=1,
+            decision=dec,
+            reviewer_role=ActorRole.OPERATIONS_REVIEWER,
+            namespace=ReviewNamespace.SIMULATED,
+        )
+        p = sm.simulate_review_preview(sim_rec)
+        assert p.projected_status == expected
+        assert p.formal_state_mutated is False
+        assert sm.status == TaskStatus.REVIEW_PENDING
+        assert sm.current_valid_reviews() == ()
+
+
+def test_p0_03_role_transition_matrix_enforced_and_unknown_roles_rejected() -> None:
+    sm = TaskStateMachine("DY-DEV-001-02", TaskKind.ENGINEERING)
+
+    # Unknown / raw string / None roles strictly rejected
+    for bad_role in ("ChatGPT", "Admin", "", None, 123):
+        with pytest.raises(UnauthorizedActorError):
+            sm.transition(TaskStatus.CLAIMED, bad_role)  # type: ignore[arg-type]
+
+    # Operations reviewer & ProjectOwner cannot claim or produce
+    with pytest.raises(UnauthorizedActorError):
+        sm.transition(TaskStatus.CLAIMED, ActorRole.OPERATIONS_REVIEWER)
+    with pytest.raises(UnauthorizedActorError):
+        sm.transition(TaskStatus.CLAIMED, ActorRole.PROJECT_OWNER)
+
+    # Executor claims, but cannot cancel
+    sm.transition(TaskStatus.CLAIMED, ActorRole.EXECUTOR)
+    with pytest.raises(UnauthorizedActorError):
+        sm.transition(TaskStatus.CANCELLED, ActorRole.EXECUTOR)
+
+    # Reviewer cannot drive PRODUCING / TECH_QA / REVIEW_PENDING
+    with pytest.raises(UnauthorizedActorError):
+        sm.transition(TaskStatus.PRODUCING, ActorRole.OPERATIONS_REVIEWER)
+    sm.transition(TaskStatus.PRODUCING, ActorRole.EXECUTOR)
+    with pytest.raises(UnauthorizedActorError):
+        sm.transition(TaskStatus.TECH_QA, ActorRole.PROJECT_OWNER)
+    sm.transition(TaskStatus.TECH_QA, ActorRole.EXECUTOR)
+    with pytest.raises(UnauthorizedActorError):
+        sm.transition(TaskStatus.REVIEW_PENDING, ActorRole.OPERATIONS_REVIEWER)
+    sm.transition(TaskStatus.REVIEW_PENDING, ActorRole.EXECUTOR)
+
+    # Executor cannot block a REVIEW_PENDING task or close an APPROVED task
+    with pytest.raises(UnauthorizedActorError):
+        sm.transition(TaskStatus.BLOCKED, ActorRole.EXECUTOR)
+
+    sm.apply_review(
+        ReviewRecord(
+            review_id="formal:pass-role-test",
+            task_id="DY-DEV-001-02",
+            revision=1,
+            decision=ReviewDecision.PASS,
+            reviewer_role=ActorRole.OPERATIONS_REVIEWER,
+            namespace=ReviewNamespace.FORMAL,
+        )
+    )
+    with pytest.raises(UnauthorizedActorError):
+        sm.transition(TaskStatus.COMPLETED, ActorRole.EXECUTOR)
+    with pytest.raises(UnauthorizedActorError):
+        sm.transition(TaskStatus.BLOCKED, ActorRole.EXECUTOR)
+    sm.transition(TaskStatus.COMPLETED, ActorRole.PROJECT_OWNER, "owner accepted")
+    assert sm.status == TaskStatus.COMPLETED
+
+
+def test_p1_04_blocked_without_trusted_context_default_denied() -> None:
+    # Restored BLOCKED without BlockContext -> recovery default-denied
+    sm_no_ctx = TaskStateMachine.restore_for_execution(
+        "DY-DEV-001-02",
+        TaskKind.ENGINEERING,
+        TaskStatus.BLOCKED,
+        revision=1,
+        recovery_authorized_by=ActorRole.OPERATIONS_REVIEWER,
+        block_context=None,
+    )
+    for target in (
+        TaskStatus.PENDING,
+        TaskStatus.CLAIMED,
+        TaskStatus.PRODUCING,
+        TaskStatus.TECH_QA,
+        TaskStatus.REVIEW_PENDING,
+        TaskStatus.REVISION_REQUIRED,
+    ):
+        with pytest.raises(InvalidTransitionError):
+            sm_no_ctx.transition(target, ActorRole.OPERATIONS_REVIEWER)
+
+    # Restored BLOCKED with untrusted BlockContext -> recovery default-denied
+    untrusted_ctx = BlockContext(prior_status=TaskStatus.PRODUCING, reason="unverified", trusted=False)
+    sm_untrusted = TaskStateMachine.restore_for_execution(
+        "DY-DEV-001-02",
+        TaskKind.ENGINEERING,
+        TaskStatus.BLOCKED,
+        revision=1,
+        recovery_authorized_by=ActorRole.PROJECT_OWNER,
+        block_context=untrusted_ctx,
+    )
+    with pytest.raises(InvalidTransitionError):
+        sm_untrusted.transition(TaskStatus.PRODUCING, ActorRole.PROJECT_OWNER)
+
+    # Cancellation by Operations/Owner remains legal when unrecoverable
+    sm_untrusted.transition(TaskStatus.CANCELLED, ActorRole.PROJECT_OWNER, "cancel unrecoverable block")
+    assert sm_untrusted.status == TaskStatus.CANCELLED
+
+
+def test_p1_04_post_approval_blocked_forces_revision_increment_and_fresh_review() -> None:
+    sm = TaskStateMachine("DY-DEV-001-02", TaskKind.ENGINEERING, revision=1)
+    _advance_to_review_pending(sm)
+    sm.apply_review(
+        ReviewRecord(
+            review_id="formal:pass-v1",
+            task_id="DY-DEV-001-02",
+            revision=1,
+            decision=ReviewDecision.PASS,
+            reviewer_role=ActorRole.OPERATIONS_REVIEWER,
+            namespace=ReviewNamespace.FORMAL,
+        )
+    )
+    assert sm.status == TaskStatus.APPROVED
+    assert sm.has_valid_formal_approval() is True
+
+    # Post-approval compliance/risk block raised by Operations Reviewer
+    sm.transition(TaskStatus.BLOCKED, ActorRole.OPERATIONS_REVIEWER, "post-approval compliance hold")
+    assert sm.status == TaskStatus.BLOCKED
+    assert sm.block_context is not None
+    assert sm.block_context.prior_status == TaskStatus.APPROVED
+
+    # Cannot jump back to APPROVED, PRODUCING, or REVIEW_PENDING directly
+    for illegal_target in (
+        TaskStatus.APPROVED,
+        TaskStatus.PRODUCING,
+        TaskStatus.REVIEW_PENDING,
+        TaskStatus.PENDING,
+    ):
+        with pytest.raises(InvalidTransitionError):
+            sm.transition(illegal_target, ActorRole.OPERATIONS_REVIEWER)
+
+    # Safe recovery ONLY via BLOCKED -> REVISION_REQUIRED, invalidating prior approval
+    sm.transition(
+        TaskStatus.REVISION_REQUIRED,
+        ActorRole.OPERATIONS_REVIEWER,
+        "route post-approval block to rework",
+    )
+    assert sm.status == TaskStatus.REVISION_REQUIRED
+    assert sm.has_valid_formal_approval() is False
+    assert len(sm.invalidated_reviews) == 1
+    assert sm.invalidated_reviews[0].review_id == "formal:pass-v1"
+
+    # Rework MUST increment revision to 2 and complete fresh review before APPROVED/COMPLETED
+    with pytest.raises(RevisionIntegrityError):
+        sm.transition(TaskStatus.PRODUCING, ActorRole.EXECUTOR, new_revision=1)
+    sm.transition(TaskStatus.PRODUCING, ActorRole.EXECUTOR, "rework after post-approval block", new_revision=2)
+    sm.transition(TaskStatus.TECH_QA, ActorRole.EXECUTOR)
+    sm.transition(TaskStatus.REVIEW_PENDING, ActorRole.EXECUTOR)
+    sm.apply_review(
+        ReviewRecord(
+            review_id="formal:pass-v2",
+            task_id="DY-DEV-001-02",
+            revision=2,
+            decision=ReviewDecision.PASS,
+            reviewer_role=ActorRole.OPERATIONS_REVIEWER,
+            namespace=ReviewNamespace.FORMAL,
+        )
+    )
+    sm.transition(TaskStatus.COMPLETED, ActorRole.OPERATIONS_REVIEWER)
+    assert sm.status == TaskStatus.COMPLETED
+    assert sm.revision == 2
+
+
+def test_p1_05_arbitrary_state_construction_rejected_and_historical_import_readonly() -> None:
+    # Direct construction in non-PENDING states MUST be rejected
+    for forbidden in (
+        TaskStatus.CLAIMED,
+        TaskStatus.PRODUCING,
+        TaskStatus.TECH_QA,
+        TaskStatus.REVIEW_PENDING,
+        TaskStatus.APPROVED,
+        TaskStatus.BLOCKED,
+        TaskStatus.REVISION_REQUIRED,
+        TaskStatus.COMPLETED,
+        "DELIVERED",
+        "REVIEWING",
+        "ARCHIVED",
+    ):
+        with pytest.raises(UnauthorizedStateConstructionError):
+            TaskStateMachine("DY-WORK-0001", TaskKind.WORK, initial_status=forbidden)
+
+    # Historical import supports reading legacy/canonical states strictly read-only
+    snap = TaskStateMachine.from_historical_snapshot(
+        "DY-WORK-0001",
+        TaskKind.WORK,
+        snapshot_status="DELIVERED",
+        revision=2,
+    )
+    assert snap.mode == InstanceMode.READ_ONLY_IMPORT
+    assert snap.is_read_only is True
+    assert snap.status == TaskStatus.TECH_QA
+    assert snap.revision == 2
+
+    # ALL mutations & reviews on read-only snapshot strictly rejected
+    with pytest.raises(ReadOnlySnapshotError):
+        snap.transition(TaskStatus.REVIEW_PENDING, ActorRole.EXECUTOR)
+    with pytest.raises(ReadOnlySnapshotError):
+        snap.request_publish_readiness(ActorRole.OPERATIONS_REVIEWER)
+
+    approved_snap = TaskStateMachine.from_historical_snapshot(
+        "DY-DEV-001-02",
+        TaskKind.ENGINEERING,
+        snapshot_status=TaskStatus.APPROVED,
+        revision=1,
+    )
+    with pytest.raises(ReadOnlySnapshotError):
+        approved_snap.transition(TaskStatus.COMPLETED, ActorRole.OPERATIONS_REVIEWER)
+
+
+def test_p1_05_authorized_recovery_boundary() -> None:
+    # Executor cannot authorize mid-lifecycle recovery
+    with pytest.raises(UnauthorizedActorError):
+        TaskStateMachine.restore_for_execution(
+            "DY-DEV-001-02",
+            TaskKind.ENGINEERING,
+            TaskStatus.PRODUCING,
+            revision=1,
+            recovery_authorized_by=ActorRole.EXECUTOR,
+        )
+
+    # Cannot restore terminal state (REJECTED) for execution
+    with pytest.raises(UnauthorizedStateConstructionError):
+        TaskStateMachine.restore_for_execution(
+            "DY-DEV-001-02",
+            TaskKind.ENGINEERING,
+            TaskStatus.REJECTED,
+            revision=1,
+            recovery_authorized_by=ActorRole.PROJECT_OWNER,
+        )
+
+    # Restoring APPROVED without formal PASS review record still blocks completion
+    restored_no_rev = TaskStateMachine.restore_for_execution(
+        "DY-DEV-001-02",
+        TaskKind.ENGINEERING,
+        TaskStatus.APPROVED,
+        revision=1,
+        recovery_authorized_by=ActorRole.OPERATIONS_REVIEWER,
+    )
+    assert restored_no_rev.mode == InstanceMode.RECOVERED_AUTHORIZED
+    assert restored_no_rev.has_valid_formal_approval() is False
+    with pytest.raises(SimulatedReviewIsolationError):
+        restored_no_rev.transition(TaskStatus.COMPLETED, ActorRole.OPERATIONS_REVIEWER)
+
+    # Restoring with simulated review record strictly rejected
+    sim_rev = ReviewRecord(
+        review_id="sim:forged-restore",
+        task_id="DY-DEV-001-02",
+        revision=1,
+        decision=ReviewDecision.PASS,
+        reviewer_role=ActorRole.OPERATIONS_REVIEWER,
+        namespace=ReviewNamespace.SIMULATED,
+    )
+    with pytest.raises(SimulatedReviewIsolationError):
+        TaskStateMachine.restore_for_execution(
+            "DY-DEV-001-02",
+            TaskKind.ENGINEERING,
+            TaskStatus.APPROVED,
+            revision=1,
+            recovery_authorized_by=ActorRole.OPERATIONS_REVIEWER,
+            formal_reviews=(sim_rev,),
+        )
